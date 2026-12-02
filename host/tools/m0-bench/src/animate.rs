@@ -8,6 +8,9 @@ use std::thread::JoinHandle;
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, GetDC, ReleaseDC};
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -21,6 +24,8 @@ const RING: usize = 4096;
 pub struct Stamps {
     seq: Vec<AtomicI64>,
     time: Vec<AtomicI64>,
+    /// Number of frames the animation produced.
+    pub produced: AtomicI64,
 }
 
 impl Stamps {
@@ -28,9 +33,11 @@ impl Stamps {
         Self {
             seq: (0..RING).map(|_| AtomicI64::new(-1)).collect(),
             time: (0..RING).map(|_| AtomicI64::new(0)).collect(),
+            produced: AtomicI64::new(0),
         }
     }
     fn record(&self, seq: u32, t: i64) {
+        self.produced.fetch_add(1, Ordering::Relaxed);
         let i = seq as usize % RING;
         self.time[i].store(t, Ordering::Relaxed);
         self.seq[i].store(seq as i64, Ordering::Release);
@@ -47,7 +54,47 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESUL
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
 
-pub fn spawn(monitor: RECT, stop: Arc<AtomicBool>, stamps: Arc<Stamps>) -> JoinHandle<()> {
+/// Render like a real app: D3D11 flip-model swap chain, Present(1) every vsync, whole window = stamp colour.
+unsafe fn run_d3d(hwnd: HWND, ww: i32, wh: i32, adapter: &IDXGIAdapter1, stop: &AtomicBool, stamps: &Stamps) -> windows::core::Result<()> {
+    let (dev, ctx) = crate::gpu::create_device(adapter)?;
+    let factory: IDXGIFactory2 = adapter.GetParent()?;
+    let desc = DXGI_SWAP_CHAIN_DESC1 {
+        Width: ww as u32,
+        Height: wh as u32,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        Scaling: DXGI_SCALING_STRETCH,
+        ..Default::default()
+    };
+    let sc = factory.CreateSwapChainForHwnd(&dev, hwnd, &desc, None, None)?;
+    let mut seq: u32 = 1;
+    let mut msg = MSG::default();
+    while !stop.load(Ordering::Relaxed) {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let bb: ID3D11Texture2D = sc.GetBuffer(0)?;
+        let mut rtv = None;
+        dev.CreateRenderTargetView(&bb, None, Some(&mut rtv))?;
+        let (r, g, b) = ((seq >> 16) & 0xFF, (seq >> 8) & 0xFF, seq & 0xFF);
+        ctx.ClearRenderTargetView(rtv.as_ref().unwrap(), &[r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]);
+        stamps.record(seq, crate::gpu::now_100ns());
+        sc.Present(1, DXGI_PRESENT(0)).ok()?;
+        seq = (seq + 1) & 0x00FF_FFFF;
+    }
+    Ok(())
+}
+
+pub fn spawn(
+    monitor: RECT,
+    stop: Arc<AtomicBool>,
+    stamps: Arc<Stamps>,
+    d3d_adapter: Option<crate::gpu::Shared<IDXGIAdapter1>>,
+) -> JoinHandle<()> {
     std::thread::spawn(move || unsafe {
         let _ = timeBeginPeriod(1);
         let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -79,6 +126,14 @@ pub fn spawn(monitor: RECT, stop: Arc<AtomicBool>, stamps: Arc<Stamps>) -> JoinH
                 return;
             }
         };
+        if let Some(a) = &d3d_adapter {
+            if let Err(e) = run_d3d(hwnd, ww, wh, &a.0, &stop, &stamps) {
+                eprintln!("d3d animation failed: {e}");
+            }
+            let _ = DestroyWindow(hwnd);
+            let _ = timeEndPeriod(1);
+            return;
+        }
         let mut x = 0;
         let mut seq: u32 = 1;
         let mut msg = MSG::default();

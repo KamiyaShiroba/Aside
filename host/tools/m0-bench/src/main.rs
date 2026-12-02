@@ -39,6 +39,8 @@ struct Args {
     fps: Option<u32>,
     seconds: u64,
     animate: bool,
+    animate_d3d: bool,
+    no_encode: bool,
     out: String,
 }
 
@@ -52,6 +54,8 @@ fn parse_args() -> Args {
         fps: None,
         seconds: 10,
         animate: false,
+        animate_d3d: false,
+        no_encode: false,
         out: "target/m0-out".into(),
     };
     let mut it = std::env::args().skip(1);
@@ -73,6 +77,11 @@ fn parse_args() -> Args {
             "--fps" => a.fps = Some(v().parse().expect("fps")),
             "--seconds" => a.seconds = v().parse().expect("seconds"),
             "--animate" => a.animate = true,
+            "--animate-d3d" => {
+                a.animate = true;
+                a.animate_d3d = true
+            }
+            "--no-encode" => a.no_encode = true,
             "--out" => a.out = v(),
             o => panic!("unknown argument {o}"),
         }
@@ -196,14 +205,15 @@ fn main() -> Result<()> {
 
     let stop = Arc::new(AtomicBool::new(false));
     let stamps = args.animate.then(|| Arc::new(animate::Stamps::new()));
-    let anim = stamps.clone().map(|s| animate::spawn(mon.rect, stop.clone(), s));
+    let d3d_adapter = args.animate_d3d.then(|| Shared(adapter.adapter.clone()));
+    let anim = stamps.clone().map(|s| animate::spawn(mon.rect, stop.clone(), s, d3d_adapter));
     if anim.is_some() {
         std::thread::sleep(Duration::from_millis(300));
     }
 
     let (tx, rx) = mpsc::channel();
     // Allow delivery up to 2x the monitor rate; the encoder rate is what we measure.
-    let cap = Capture::start(&dev, &ctx, mon.hmonitor, ring.clone(), tx, stamps, 10_000_000 / (fps as i64 * 2))?;
+    let cap = Capture::start(&dev, &ctx, mon.hmonitor, ring.clone(), tx, stamps.clone(), 10_000_000 / (fps as i64 * 2))?;
     println!("WGC      : MinUpdateInterval {}", if cap.min_interval_ok { "set" } else { "NOT supported (capped ~60 fps)" });
 
     let ext = match args.codec {
@@ -228,9 +238,23 @@ fn main() -> Result<()> {
     let (mut captured, mut encoded, mut keyframes, mut bytes) = (0u64, 0u64, 0u64, 0u64);
     let mut first_bytes: Option<Vec<u8>> = None;
 
+    // Every captured frame's DWM timestamp, to analyse delivery cadence independent of encoding.
+    let mut frame_times: Vec<i64> = Vec::new();
+    // Draw times of every captured frame (identifies which app frame the capture contains).
+    let mut drawn_seen: Vec<i64> = Vec::new();
+    let produced_at_start = stamps.as_ref().map(|s| s.produced.load(Ordering::Relaxed)).unwrap_or(0);
+
     let t0 = Instant::now();
     let deadline = t0 + Duration::from_secs(args.seconds);
-    while Instant::now() < deadline {
+    while args.no_encode && Instant::now() < deadline {
+        if let Ok(cf) = rx.recv_timeout(Duration::from_millis(5)) {
+            captured += 1;
+            frame_times.push(cf.frame_time);
+            drawn_seen.extend(cf.drawn);
+            ring.0.release(cf.slot);
+        }
+    }
+    while !args.no_encode && Instant::now() < deadline {
         while let Some(ev) = enc.poll_event()? {
             match ev {
                 Event::NeedInput => need_input += 1,
@@ -257,6 +281,8 @@ fn main() -> Result<()> {
         if need_input > 0 {
             if let Ok(cf) = rx.try_recv() {
                 captured += 1;
+                frame_times.push(cf.frame_time);
+                drawn_seen.extend(cf.drawn);
                 let mut t = Timing { drawn: cf.drawn, frame_time: cf.frame_time, arrived: cf.arrived, ..Default::default() };
                 t.convert_start = now_100ns();
                 conv.convert(cf.slot, next_nv12)?;
@@ -275,6 +301,7 @@ fn main() -> Result<()> {
         std::thread::yield_now();
     }
     let elapsed = t0.elapsed().as_secs_f64();
+    let produced = stamps.as_ref().map(|s| s.produced.load(Ordering::Relaxed)).unwrap_or(0) - produced_at_start;
 
     cap.stop();
     stop.store(true, Ordering::Relaxed);
@@ -294,6 +321,40 @@ fn main() -> Result<()> {
 
     println!();
     println!("Results ({elapsed:.1} s):");
+    if produced > 0 {
+        let mut d = drawn_seen.clone();
+        d.sort_unstable();
+        d.dedup();
+        let mut ft = frame_times.clone();
+        ft.sort_unstable();
+        ft.dedup();
+        println!(
+            "  content: app produced {produced} frames ({:.1} fps); captures {} / distinct timestamps {} / distinct app frames seen {} ({:.1}% of produced)",
+            produced as f64 / elapsed,
+            frame_times.len(),
+            ft.len(),
+            d.len(),
+            d.len() as f64 * 100.0 / produced as f64
+        );
+    }
+    if frame_times.len() > 2 {
+        let period = 1000.0 / fps as f64;
+        let mut iv: Vec<f64> = frame_times.windows(2).map(|w| ms(w[1] - w[0])).collect();
+        let late = iv.iter().filter(|&&d| d > period * 1.5).count();
+        let early = iv.iter().filter(|&&d| d < period * 0.5).count();
+        println!(
+            "  capture cadence: {:.1} fps delivered; interval vs {period:.2} ms period: {late} gaps > 1.5x, {early} < 0.5x",
+            captured as f64 / elapsed
+        );
+        // Coarse histogram in units of the refresh period.
+        let mut buckets = [0usize; 6];
+        for d in &iv {
+            let k = ((d / period).round() as usize).min(5);
+            buckets[k] += 1;
+        }
+        println!("  interval histogram (x period): 0:{} 1:{} 2:{} 3:{} 4:{} 5+:{}", buckets[0], buckets[1], buckets[2], buckets[3], buckets[4], buckets[5]);
+        report("frame interval", &mut iv);
+    }
     println!(
         "  frames captured {captured}, encoded {encoded} ({:.1} fps), dropped at capture {}, keyframes {keyframes}",
         encoded as f64 / elapsed,

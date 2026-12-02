@@ -89,7 +89,8 @@ impl Capture {
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &rt_dev,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
+            // 4 buffers: with 2, any short stall in the callback makes WGC skip frames (see m0-report).
+            std::env::var("M0_POOL").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
             size,
         )?;
         let session = pool.CreateCaptureSession(&item)?;
