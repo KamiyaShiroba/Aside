@@ -208,7 +208,15 @@ M0 实测：显示器由 NVIDIA 驱动、却用 Intel 采集和编码时，总�
 
 实现时以 Sunshine 源码（`src/rtsp.cpp`、`src/stream.cpp`、`src/nvhttp.cpp` 等）和 moonlight-common-c 为准。
 
-**阶段二：** Aside 扩展。扩展只在双方都声明支持时启用，标准 Moonlight 客户端照常可用。
+**阶段二：** 切换到 Aside 自有协议，**发布版不再接受标准 Moonlight 客户端**（2026-12-03 决定）。
+- 兼容 Moonlight 只是开发期的测试手段：M1~M2 用官方 Moonlight 当测试客户端，等 M3 的 Aside 安卓端能用之后，默认关闭兼容层。
+- 兼容层做成编译开关（cargo feature `gamestream-compat`），只在开发构建里启用，发布版不编译进去。
+- 不兼容的好处：
+  - 不再广播 `_nvstream._tcp`，Aside 主机不会出现在别人的 Moonlight 列表里；
+  - 不占用 GameStream 的固定端口（47984~48010），可以和本机已装的 Sunshine/Apollo 共存；
+  - 配对、协议版本、能力声明都按 Aside 自己的设计来（扫码配对、信任分级、协议版本号，§5.1、§11），不必背 GameStream 的历史包袱。
+- 媒体层（RTP 分片、FEC、ENet 控制通道、加密方式）在 M1 里已经实现并验证过，自有协议可以继续沿用这些成熟设计，只是握手、端口、发现和配对换成 Aside 自己的。
+- 下文提到"标准 Moonlight 客户端"的地方，只适用于开发期的兼容模式。
 - 能力声明：在 serverinfo 和 RTSP 协商里加 Aside 专属字段。
 - 协议版本：握手时双方声明 Aside 协议版本和能力列表。电脑端和平板端各自更新，版本不兼容时给出明确提示（例如"请更新平板端 App"），而不是连上后出现奇怪的行为。
 - 扩展消息：在 ENet 控制通道上使用新的消息类型。包括链路统计上报、动态调整编码参数和接收分辨率上限（§7）、色彩与 HDR 能力声明（§8）、仅观看声明（§9.3）。

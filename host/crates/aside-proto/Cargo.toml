@@ -1,0 +1,30 @@
+[package]
+name = "aside-proto"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "GameStream/Moonlight-compatible host protocol (discovery, pairing, RTSP, streaming) plus Aside extensions"
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rcgen.workspace = true
+rsa.workspace = true
+sha2.workspace = true
+aes.workspace = true
+x509-parser.workspace = true
+rand.workspace = true
+hex.workspace = true
+mdns-sd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+url.workspace = true
+tracing.workspace = true
