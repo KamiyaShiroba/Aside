@@ -1,0 +1,5 @@
+host/target/
+.local/
+*.h264
+*.h265
+*.ivf

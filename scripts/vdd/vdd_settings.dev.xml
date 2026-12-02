@@ -1,0 +1,38 @@
+<?xml version='1.0' encoding='utf-8'?>
+<!-- Aside dev config for VirtualDisplayDriver (MttVDD). Copied to C:\VirtualDisplayDriver\vdd_settings.xml -->
+<vdd_settings>
+    <monitors>
+        <count>1</count>
+    </monitors>
+    <gpu>
+        <!-- M0: the virtual display must render on the GPU that encodes (see docs/m0-report.md) -->
+        <friendlyname>NVIDIA GeForce RTX 4070 Laptop GPU</friendlyname>
+    </gpu>
+    <global>
+        <g_refresh_rate>30</g_refresh_rate>
+        <g_refresh_rate>60</g_refresh_rate>
+        <g_refresh_rate>72</g_refresh_rate>
+        <g_refresh_rate>90</g_refresh_rate>
+        <g_refresh_rate>120</g_refresh_rate>
+        <g_refresh_rate>144</g_refresh_rate>
+    </global>
+    <resolutions>
+        <resolution><width>1920</width><height>1080</height><refresh_rate>60</refresh_rate></resolution>
+        <resolution><width>1920</width><height>1200</height><refresh_rate>60</refresh_rate></resolution>
+        <resolution><width>2560</width><height>1440</height><refresh_rate>60</refresh_rate></resolution>
+        <resolution><width>2560</width><height>1600</height><refresh_rate>60</refresh_rate></resolution>
+        <resolution><width>2800</width><height>1752</height><refresh_rate>60</refresh_rate></resolution>
+        <resolution><width>2880</width><height>1800</height><refresh_rate>60</refresh_rate></resolution>
+        <resolution><width>3000</width><height>2000</height><refresh_rate>60</refresh_rate></resolution>
+    </resolutions>
+    <options>
+        <CustomEdid>false</CustomEdid>
+        <PreventSpoof>false</PreventSpoof>
+        <EdidCeaOverride>false</EdidCeaOverride>
+        <HardwareCursor>true</HardwareCursor>
+        <SDR10bit>false</SDR10bit>
+        <HDRPlus>false</HDRPlus>
+        <logging>true</logging>
+        <debuglogging>false</debuglogging>
+    </options>
+</vdd_settings>
