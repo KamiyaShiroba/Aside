@@ -1,0 +1,174 @@
+//! Adapter / monitor enumeration and D3D11 device creation.
+
+use std::sync::OnceLock;
+
+use windows::core::{Interface, Result, PCWSTR};
+use windows::Win32::Foundation::{HMODULE, LUID, RECT};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS, HMONITOR};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+
+/// Wrapper that lets us move COM pointers between threads.
+/// D3D11 device/context are created multithread-protected, MF objects are free-threaded.
+pub struct Shared<T>(pub T);
+unsafe impl<T> Send for Shared<T> {}
+unsafe impl<T> Sync for Shared<T> {}
+
+pub struct AdapterInfo {
+    pub index: u32,
+    pub name: String,
+    pub luid: LUID,
+    pub software: bool,
+    pub adapter: IDXGIAdapter1,
+}
+
+pub struct MonitorInfo {
+    pub index: usize,
+    pub device_name: String,
+    pub hmonitor: HMONITOR,
+    pub rect: RECT,
+    pub adapter_index: u32,
+    pub refresh_hz: u32,
+}
+
+pub fn wide_to_string(w: &[u16]) -> String {
+    let end = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+    String::from_utf16_lossy(&w[..end])
+}
+
+fn refresh_of(name: &[u16; 32]) -> u32 {
+    unsafe {
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm).as_bool() {
+            dm.dmDisplayFrequency
+        } else {
+            0
+        }
+    }
+}
+
+pub fn enumerate() -> Result<(Vec<AdapterInfo>, Vec<MonitorInfo>)> {
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+        let mut adapters = Vec::new();
+        let mut monitors = Vec::new();
+        let mut i = 0;
+        while let Ok(a) = factory.EnumAdapters1(i) {
+            let d = a.GetDesc1()?;
+            let software = (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
+            let mut j = 0;
+            while let Ok(o) = a.EnumOutputs(j) {
+                let od = o.GetDesc()?;
+                if od.AttachedToDesktop.as_bool() {
+                    monitors.push(MonitorInfo {
+                        index: monitors.len(),
+                        device_name: wide_to_string(&od.DeviceName),
+                        hmonitor: od.Monitor,
+                        rect: od.DesktopCoordinates,
+                        adapter_index: i,
+                        refresh_hz: refresh_of(&od.DeviceName),
+                    });
+                }
+                j += 1;
+            }
+            adapters.push(AdapterInfo {
+                index: i,
+                name: wide_to_string(&d.Description),
+                luid: d.AdapterLuid,
+                software,
+                adapter: a,
+            });
+            i += 1;
+        }
+        Ok((adapters, monitors))
+    }
+}
+
+pub fn create_device(adapter: &IDXGIAdapter1) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    unsafe {
+        let mut dev = None;
+        let mut ctx = None;
+        D3D11CreateDevice(
+            adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut dev),
+            None,
+            Some(&mut ctx),
+        )?;
+        let dev = dev.unwrap();
+        let mt: ID3D11Multithread = dev.cast()?;
+        let _ = mt.SetMultithreadProtected(true.into());
+        Ok((dev, ctx.unwrap()))
+    }
+}
+
+pub fn create_texture(
+    dev: &ID3D11Device,
+    w: u32,
+    h: u32,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    bind: u32,
+) -> Result<ID3D11Texture2D> {
+    unsafe {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: bind,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex = None;
+        dev.CreateTexture2D(&desc, None, Some(&mut tex))?;
+        Ok(tex.unwrap())
+    }
+}
+
+/// GDI device name (e.g. `\\.\DISPLAY55`) of the first active display whose adapter
+/// description contains `needle` (e.g. "Virtual Display Driver").
+pub fn display_by_adapter_string(needle: &str) -> Option<String> {
+    use windows::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE};
+    let needle = needle.to_lowercase();
+    let mut i = 0;
+    loop {
+        let mut dd = DISPLAY_DEVICEW { cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+        if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), i, &mut dd, 0) }.as_bool() {
+            return None;
+        }
+        let active = dd.StateFlags.0 & DISPLAY_DEVICE_ACTIVE.0 != 0;
+        if active && wide_to_string(&dd.DeviceString).to_lowercase().contains(&needle) {
+            return Some(wide_to_string(&dd.DeviceName));
+        }
+        i += 1;
+    }
+}
+
+/// QPC time in 100 ns units (same time base as WGC `SystemRelativeTime`).
+pub fn now_100ns() -> i64 {
+    static FREQ: OnceLock<i64> = OnceLock::new();
+    let f = *FREQ.get_or_init(|| {
+        let mut f = 0i64;
+        unsafe {
+            let _ = QueryPerformanceFrequency(&mut f);
+        }
+        f
+    });
+    let mut c = 0i64;
+    unsafe {
+        let _ = QueryPerformanceCounter(&mut c);
+    }
+    (c as i128 * 10_000_000 / f as i128) as i64
+}

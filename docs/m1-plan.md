@@ -10,7 +10,7 @@ M1 内容多，拆成 5 个小阶段。每个阶段都用 Moonlight 安卓客户
 | **M1.1 发现与配对** ✅ 2026-12-03 已用 Moonlight 安卓客户端验证 | mDNS 广播；HTTP/HTTPS 服务（`/serverinfo`、`/pair`、`/unpair`）；服务器证书生成和持久化；PIN 配对的 5 个步骤；已配对客户端列表 | Moonlight 自动发现电脑，输入 PIN 后显示"已配对" |
 | **M1.2 应用列表与启动** ✅ 2026-12-03 | `/applist`（只有一个"桌面"）、`/launch`、`/resume`、`/cancel`；会话参数（分辨率、帧率、密钥） | Moonlight 能看到"桌面"，点击后进入连接流程 |
 | **M1.3 RTSP 握手** ✅ 2026-12-03 已用 Moonlight 安卓客户端验证（平板要求 1080p60 HEVC 16 Mbps，csc=2 即 BT.709 有限范围） | RTSP over TCP 48010：OPTIONS、DESCRIBE、SETUP（音频、视频、控制）、ANNOUNCE、PLAY；解析客户端参数 | Moonlight 走完握手，开始等待视频 |
-| **M1.4 视频** | 把 M0 的采集和编码链路接进来；RTP 分片、Reed-Solomon FEC、视频包头；响应关键帧请求；SDR 色彩标记（BT.709，全范围） | 平板上看到电脑画面 |
+| **M1.4 视频** ✅ 2026-12-03 平板上看到画面（含最小控制通道：ENet + AES-GCM、IDR 请求、正常结束消息） | 把 M0 的采集和编码链路接进来；RTP 分片、Reed-Solomon FEC、视频包头；响应关键帧请求；SDR 色彩标记（BT.709，全范围） | 平板上看到电脑画面 |
 | **M1.5 控制与输入** | ENet 控制通道（AES-GCM 加密）；心跳、丢包统计、IDR 请求；键盘和鼠标注入 | 能在平板上操作电脑 |
 
 音频不在 M1 范围内（设计文档里音频默认关闭，§9.9）。如果 Moonlight 要求音频流才能正常工作，就先发静音流。[待验证]

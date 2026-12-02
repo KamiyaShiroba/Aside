@@ -1,0 +1,109 @@
+//! Starts/stops the video pipeline once RTSP (PLAY), the control stream and the client's
+//! video ping are all in place, and sends packetized frames to the client.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use aside_media::{gpu, Codec, EncodedFrame, VideoParams, VideoPipeline};
+use aside_proto::control::{ControlEvent, ControlServer};
+use aside_proto::rtsp::{StreamConfig, StreamState};
+use aside_proto::session::SharedSession;
+use aside_proto::video::Packetizer;
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+
+const FEC_PERCENTAGE: u32 = 20;
+
+pub async fn run(launch: SharedSession, state: Arc<StreamState>, video_sock: Arc<UdpSocket>, control_bind: SocketAddr) -> anyhow::Result<()> {
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<ControlEvent>();
+    let _control = ControlServer::start(control_bind, launch.clone(), move |e| {
+        let _ = ev_tx.send(e);
+    })?;
+
+    let mut control_up = false;
+    let mut active: Option<(VideoPipeline, tokio::task::JoinHandle<()>)> = None;
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        tokio::select! {
+            ev = ev_rx.recv() => match ev {
+                Some(ControlEvent::Connected(a)) => { tracing::info!("control up ({a})"); control_up = true; }
+                Some(ControlEvent::IdrRequest) => if let Some((p, _)) = &active { p.request_idr(); },
+                Some(ControlEvent::Input(_)) => {}
+                Some(ControlEvent::Disconnected) | None => {
+                    control_up = false;
+                    if let Some((p, t)) = active.take() { t.abort(); drop(p); tracing::info!("stream stopped (client disconnected)"); }
+                }
+            },
+            _ = tick.tick() => {
+                let has_launch = launch.lock().unwrap().is_some();
+                if !has_launch {
+                    if let Some((p, t)) = active.take() { t.abort(); drop(p); tracing::info!("stream stopped (session cancelled)"); }
+                    continue;
+                }
+                if active.is_none() && control_up && *state.played.lock().unwrap() {
+                    let peer = *state.video_peer.lock().unwrap();
+                    let cfg = state.announced.lock().unwrap().clone();
+                    if let (Some(peer), Some(cfg)) = (peer, cfg) {
+                        match start(&cfg, peer, video_sock.clone()) {
+                            Ok(a) => active = Some(a),
+                            Err(e) => tracing::error!("failed to start video: {e:#}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn start(cfg: &StreamConfig, peer: SocketAddr, sock: Arc<UdpSocket>) -> anyhow::Result<(VideoPipeline, tokio::task::JoinHandle<()>)> {
+    let codec = match cfg.video_format {
+        0 => Codec::H264,
+        1 => Codec::Hevc,
+        2 => Codec::Av1,
+        f => anyhow::bail!("unsupported video format {f}"),
+    };
+    let monitor = std::env::var("ASIDE_MONITOR").ok().or_else(|| gpu::display_by_adapter_string("Virtual Display Driver"));
+    let params = VideoParams {
+        monitor,
+        width: cfg.width,
+        height: cfg.height,
+        fps: cfg.fps,
+        bitrate_kbps: cfg.bitrate_kbps,
+        codec,
+        full_range: cfg.encoder_csc_mode & 1 == 1,
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel::<EncodedFrame>();
+    let pipeline = VideoPipeline::start(params, move |f| {
+        let _ = tx.send(f);
+    })?;
+    tracing::info!("streaming to {peer}: {}", pipeline.description);
+
+    let mut pk = Packetizer::new(cfg.packet_size, FEC_PERCENTAGE, cfg.min_required_fec_packets);
+    let epoch = gpu::now_100ns();
+    let sender = tokio::spawn(async move {
+        let (mut frames, mut bytes, mut last_log) = (0u64, 0u64, std::time::Instant::now());
+        while let Some(f) = rx.recv().await {
+            let now = gpu::now_100ns();
+            let base = if f.captured_at > 0 { f.captured_at } else { now };
+            let ts = ((base - epoch).max(0) as i128 * 9 / 1000) as u32;
+            let latency = ((now - base).max(0) / 1000).min(u16::MAX as i64) as u16;
+            for p in pk.packetize(&f.data, f.keyframe, ts, latency) {
+                if let Err(e) = sock.send_to(&p, peer).await {
+                    tracing::warn!("video send: {e}");
+                }
+                bytes += p.len() as u64;
+            }
+            frames += 1;
+            if f.keyframe {
+                tracing::info!("sent keyframe ({} bytes)", f.data.len());
+            }
+            if last_log.elapsed() >= Duration::from_secs(5) {
+                let secs = last_log.elapsed().as_secs_f64();
+                tracing::info!("video: {:.1} fps, {:.1} Mbps on the wire", frames as f64 / secs, bytes as f64 * 8.0 / secs / 1e6);
+                (frames, bytes, last_log) = (0, 0, std::time::Instant::now());
+            }
+        }
+    });
+    Ok((pipeline, sender))
+}

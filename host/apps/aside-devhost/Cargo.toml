@@ -8,6 +8,7 @@ description = "M1 development host: Moonlight-compatible server run from the con
 
 [dependencies]
 aside-proto = { path = "../../crates/aside-proto" }
+aside-media = { path = "../../crates/aside-media" }
 anyhow.workspace = true
 tokio.workspace = true
 tracing.workspace = true

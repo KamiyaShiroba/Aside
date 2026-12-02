@@ -1,6 +1,9 @@
 //! Aside host protocol: GameStream/Moonlight-compatible layer (M1) plus Aside extensions (later).
 
 pub mod clients;
+pub mod control;
+pub mod fec;
+pub mod video;
 pub mod http;
 pub mod identity;
 pub mod mdns;

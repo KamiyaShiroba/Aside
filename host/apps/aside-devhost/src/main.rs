@@ -8,7 +8,9 @@ use aside_proto::clients::ClientStore;
 use aside_proto::http::{serve_http, serve_https, Handler};
 use aside_proto::identity::{data_dir, Identity};
 use aside_proto::nvhttp::{HostConfig, NvHttp, RTSP_PORT, SCM_H264, SCM_HEVC};
-use aside_proto::rtsp::{serve_pings, serve_rtsp, RtspServer, StreamState, AUDIO_PORT, VIDEO_PORT};
+use aside_proto::rtsp::{serve_pings, serve_rtsp, RtspServer, StreamState, AUDIO_PORT, CONTROL_PORT, VIDEO_PORT};
+
+mod stream;
 use tokio::net::{TcpListener, UdpSocket};
 use rsa::pkcs8::EncodePrivateKey;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -48,8 +50,10 @@ async fn main() -> Result<()> {
     let rtsp = tokio::spawn(serve_rtsp(TcpListener::bind(SocketAddr::new(bind, RTSP_PORT)).await?, rtsp_srv));
     let video_sock = Arc::new(UdpSocket::bind(SocketAddr::new(bind, VIDEO_PORT)).await?);
     let audio_sock = Arc::new(UdpSocket::bind(SocketAddr::new(bind, AUDIO_PORT)).await?);
-    tokio::spawn(serve_pings(video_sock, nv.stream.clone(), state.clone(), true));
+    tokio::spawn(serve_pings(video_sock.clone(), nv.stream.clone(), state.clone(), true));
     tokio::spawn(serve_pings(audio_sock, nv.stream.clone(), state.clone(), false));
+    // Control stream (ENet, 47999) + video pipeline.
+    let streamer = tokio::spawn(stream::run(nv.stream.clone(), state.clone(), video_sock, SocketAddr::new(bind, CONTROL_PORT)));
 
     // PIN prompts from the console.
     tokio::spawn(async move {
@@ -71,6 +75,7 @@ async fn main() -> Result<()> {
         r = http => r??,
         r = https => r??,
         r = rtsp => r??,
+        r = streamer => r??,
         _ = tokio::signal::ctrl_c() => {}
     }
     Ok(())
