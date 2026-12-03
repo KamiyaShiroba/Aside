@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Aside</string>
+
+    <string name="nav_computers">电脑</string>
+    <string name="nav_settings">设置</string>
+
+    <string name="computers_title">电脑</string>
+    <string name="computers_add">添加电脑</string>
+    <string name="computers_online">在线 %1$d</string>
+    <string name="computers_offline">离线 %1$d</string>
+    <string name="computers_online_badge">在线</string>
+    <string name="computers_empty_title">还没有电脑</string>
+    <string name="computers_empty_body">在 Windows 电脑上安装 Aside，然后扫描电脑上显示的二维码完成配对。</string>
+    <string name="computers_paired">已配对</string>
+    <string name="computers_not_paired">未配对</string>
+    <string name="cd_expand">展开</string>
+    <string name="cd_collapse">收起</string>
+
+    <string name="settings_title">设置</string>
+    <string name="settings_about">关于</string>
+    <string name="settings_app_version">App 版本</string>
+    <string name="settings_core_version">核心版本</string>
+</resources>

@@ -1,0 +1,8 @@
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+.kotlin/
+# Built from host/crates/aside-client by the cargoBuild task.
+app/src/main/jniLibs/
