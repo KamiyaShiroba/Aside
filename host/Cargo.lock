@@ -104,8 +104,13 @@ name = "aside-client"
 version = "0.1.0"
 dependencies = [
  "android_logger",
+ "anyhow",
+ "aside-proto",
  "jni",
  "log",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

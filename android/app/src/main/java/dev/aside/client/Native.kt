@@ -1,14 +1,52 @@
 package dev.aside.client
 
+import android.annotation.SuppressLint
+import android.content.Context
+import android.os.Build
+import android.provider.Settings
+import java.security.MessageDigest
+
 /** The Rust core (host/crates/aside-client), built into libaside_client.so. */
 object Native {
     init {
         System.loadLibrary("aside_client")
-        init()
     }
 
-    private external fun init()
+    @Volatile private var ready = false
+
+    /** Loads the core with this device's identity. Safe to call more than once. */
+    fun start(context: Context) {
+        if (ready) return
+        synchronized(this) {
+            if (ready) return
+            val app = context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0"
+            init(context.filesDir.resolve("identity").absolutePath, deviceId(context), deviceName(context), app)
+            ready = true
+        }
+    }
+
+    /** Stable per-device id (design §4.2): SHA-256 of ANDROID_ID, so the raw id never leaves the tablet. */
+    @SuppressLint("HardwareIds")
+    private fun deviceId(context: Context): String {
+        val raw = Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID) ?: "unknown"
+        val digest = MessageDigest.getInstance("SHA-256").digest(("aside:" + raw).toByteArray())
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    /** The name the user gave the tablet, else the model. */
+    private fun deviceName(context: Context): String =
+        Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)?.takeIf { it.isNotBlank() }
+            ?: Build.MODEL
+
+    private external fun init(dataDir: String, deviceId: String, deviceName: String, appVersion: String)
 
     /** Version of the Rust core. */
     external fun version(): String
+
+    /** mDNS discovery of hosts; needs a MulticastLock held by the caller. */
+    external fun discoveryStart()
+    external fun discoveryStop()
+
+    /** Current hosts as a JSON array (aside-client hosts::HostView). */
+    external fun hosts(): String
 }

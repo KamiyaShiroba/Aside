@@ -69,6 +69,31 @@ fn message_box(text: &str) {
     }
 }
 
+/// Host facts for the Aside protocol control server.
+struct V1Host {
+    id: String,
+    name: String,
+    clients: Arc<ClientStore>,
+}
+
+impl aside_proto::v1::server::HostInfo for V1Host {
+    fn host_id(&self) -> String {
+        self.id.clone()
+    }
+    fn host_name(&self) -> String {
+        self.name.clone()
+    }
+    fn version(&self) -> String {
+        env!("CARGO_PKG_VERSION").to_string()
+    }
+    fn client_status(&self, cert_der: &[u8]) -> (bool, bool) {
+        match self.clients.is_paired_cert(cert_der) {
+            Some(c) => (true, c.trusted),
+            None => (false, false),
+        }
+    }
+}
+
 /// Starts the settings app (next to this exe; it is single-instance itself).
 fn open_settings() {
     let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("aside-settings.exe")));
@@ -147,7 +172,20 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
     let _mdns = if std::env::var_os("ASIDE_NO_MDNS").is_none() { Some(aside_proto::mdns::advertise(&hostname, 47989)?) } else { None };
     let key_der = identity.key.to_pkcs8_der()?.as_bytes().to_vec();
     let http = tokio::spawn(serve_http(SocketAddr::new(bind, 47989), handler.clone()));
-    let https = tokio::spawn(serve_https(SocketAddr::new(bind, 47984), identity.cert_der.clone(), key_der, handler));
+    let https = tokio::spawn(serve_https(SocketAddr::new(bind, 47984), identity.cert_der.clone(), key_der.clone(), handler));
+
+    // Aside protocol v1 (docs/protocol-v1.md): control port + `_aside._tcp` advertisement.
+    let v1_listener = aside_proto::v1::server::bind(bind, aside_proto::v1::DEFAULT_PORT).await?;
+    let v1_port = v1_listener.local_addr()?.port();
+    let v1_fp = aside_proto::v1::fingerprint(&identity.cert_der);
+    let v1_tls = aside_proto::v1::tls::server_config(identity.cert_der.clone(), key_der.clone())?;
+    let v1_info: Arc<dyn aside_proto::v1::server::HostInfo> = Arc::new(V1Host { id: identity.unique_id.clone(), name: hostname.clone(), clients: clients.clone() });
+    tokio::spawn(async move {
+        if let Err(e) = aside_proto::v1::server::serve(v1_listener, v1_tls, v1_info).await {
+            tracing::error!("Aside control server stopped: {e:#}");
+        }
+    });
+    let _v1_mdns = if std::env::var_os("ASIDE_NO_MDNS").is_none() { Some(aside_proto::v1::discovery::advertise(&hostname, &identity.unique_id, &v1_fp, v1_port)?) } else { None };
 
     // RTSP handshake. Audio pings are just absorbed (audio is off by default).
     let state = Arc::new(StreamState::default());

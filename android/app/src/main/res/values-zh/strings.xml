@@ -10,10 +10,17 @@
     <string name="computers_online">在线 %1$d</string>
     <string name="computers_offline">离线 %1$d</string>
     <string name="computers_online_badge">在线</string>
-    <string name="computers_empty_title">还没有电脑</string>
-    <string name="computers_empty_body">在 Windows 电脑上安装 Aside，然后扫描电脑上显示的二维码完成配对。</string>
+    <string name="computers_empty_title">正在查找电脑…</string>
+    <string name="computers_empty_body">请确认 Windows 电脑上的 Aside 正在运行，并且和平板在同一个网络里（或者用 USB 网络共享连接）。</string>
     <string name="computers_paired">已配对</string>
     <string name="computers_not_paired">未配对</string>
+    <string name="computers_connecting">正在连接…</string>
+    <string name="computers_unreachable">无法连接</string>
+    <string name="computers_needs_update">版本不一致，请更新 Aside</string>
+    <string name="lan_permission_title">需要访问本地网络</string>
+    <string name="lan_permission_body">Aside 通过本地网络（Wi-Fi 或 USB 网络共享）查找并连接电脑，安卓要求先授予这个权限。</string>
+    <string name="lan_permission_allow">授权</string>
+    <string name="lan_permission_settings">打开设置</string>
     <string name="cd_expand">展开</string>
     <string name="cd_collapse">收起</string>
 

@@ -398,7 +398,7 @@ M0 实测：显示器由 NVIDIA 驱动、却用 Intel 采集和编码时，总�
 ### 9.1 技术栈
 
 - Kotlin + Jetpack Compose（只用于界面）。
-- 协议栈用 moonlight-common-c，通过 JNI 调用，再加上 Aside 扩展。
+- 协议栈（2026-12-03 修订）：不用 moonlight-common-c，改为 Rust 的 `aside-client`（经 JNI 调用），和主机端共用 `aside-proto` 的协议代码，可以在电脑上做主机 + 客户端的回环测试；解码用 NDK 的 `AMediaCodec` 直接输出到 SurfaceView。原因：发布版改用 Aside 自有协议（§5.1），沿用 C 库就得维护两套实现。详见 `docs/m3-plan.md`、`docs/protocol-v1.md`。
 - 解码用 MediaCodec：Android 11+ 开启 `KEY_LOW_LATENCY`，同时用各厂商的低延迟参数（参考 moonlight-android 的做法），输出到 SurfaceView。按码流标记设置 dataspace，HDR 时传递元数据（§8）。
 - 配对时上报设备能力：屏幕分辨率和刷新率、色域、HDR 能力、解码器支持的 profile（10-bit、4:4:4、HDR10）。
 - 最低支持版本：[待定] 建议 Android 8.0+。

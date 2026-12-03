@@ -50,22 +50,42 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.aside.client.DiscoveredHost
 import dev.aside.client.R
+import dev.aside.client.rememberDiscoveredHosts
 
-/** A PC running Aside. Discovery and pairing fill this in from M3.1/M3.2. */
-data class Computer(val id: String, val name: String, val online: Boolean, val paired: Boolean)
+enum class ComputerState { Connecting, Ready, Unreachable, NeedsUpdate }
 
-/** Placeholder list until discovery exists (M3.1). */
-private val sample = listOf(
-    Computer("1", "OMEN10-KAMIYA", online = true, paired = true),
-    Computer("2", "LECOO-KAMIYA", online = false, paired = true),
+/** A PC running Aside. Online ones come from discovery; offline paired ones from M3.2 on. */
+data class Computer(val id: String, val name: String, val online: Boolean, val paired: Boolean, val state: ComputerState)
+
+private fun DiscoveredHost.toComputer() = Computer(
+    id = id.ifEmpty { name },
+    name = name,
+    online = true,
+    paired = paired,
+    state = when {
+        proto != 1 -> ComputerState.NeedsUpdate
+        status == "ready" -> ComputerState.Ready
+        status == "probing" -> ComputerState.Connecting
+        else -> ComputerState.Unreachable
+    },
 )
 
 /** Content width cap so cards don't stretch across a landscape tablet. */
 private val MaxContentWidth = 1040.dp
 
 @Composable
-fun ComputersScreen(computers: List<Computer> = sample) {
+fun ComputersScreen() {
+    LocalNetworkGate(
+        denied = { gate -> ComputerList(emptyList(), searching = false, gate = gate) },
+    ) {
+        ComputerList(rememberDiscoveredHosts().map { it.toComputer() }, searching = true, gate = null)
+    }
+}
+
+@Composable
+private fun ComputerList(computers: List<Computer>, searching: Boolean, gate: (@Composable () -> Unit)?) {
     var onlineOpen by rememberSaveable { mutableStateOf(true) }
     var offlineOpen by rememberSaveable { mutableStateOf(true) }
     val online = computers.filter { it.online }
@@ -89,7 +109,9 @@ fun ComputersScreen(computers: List<Computer> = sample) {
                     }
                 }
             }
-            if (computers.isEmpty()) {
+            if (gate != null) {
+                item { gate() }
+            } else if (computers.isEmpty() && searching) {
                 item { EmptyState() }
             }
             group("online", onlineTitle, online, onlineOpen) { onlineOpen = !onlineOpen }
@@ -146,8 +168,15 @@ private fun ComputerCard(c: Computer) {
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        stringResource(if (c.paired) R.string.computers_paired else R.string.computers_not_paired),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        stringResource(
+                            when (c.state) {
+                                ComputerState.Connecting -> R.string.computers_connecting
+                                ComputerState.Unreachable -> R.string.computers_unreachable
+                                ComputerState.NeedsUpdate -> R.string.computers_needs_update
+                                ComputerState.Ready -> if (c.paired) R.string.computers_paired else R.string.computers_not_paired
+                            },
+                        ),
+                        color = if (c.state == ComputerState.Unreachable || c.state == ComputerState.NeedsUpdate) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 13.sp,
                     )
                 }

@@ -95,7 +95,7 @@ pub async fn serve_http(addr: SocketAddr, h: Handler) -> Result<()> {
 /// Accepts any client certificate at the TLS layer; authorisation is done per request
 /// by matching the certificate against the paired-client list.
 #[derive(Debug)]
-struct AcceptAnyClientCert(Arc<CryptoProvider>);
+pub(crate) struct AcceptAnyClientCert(pub(crate) Arc<CryptoProvider>);
 
 impl ClientCertVerifier for AcceptAnyClientCert {
     fn offer_client_auth(&self) -> bool {
