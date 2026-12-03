@@ -20,12 +20,15 @@ pub struct Packetizer {
     fec_percentage: u32,
     min_parity: u32,
     next_seq: u16,
+    /// streamPacketIndex counter. The client compares it as a 24-bit number, so it must not
+    /// wrap with the 16-bit RTP sequence number (doing so froze the stream after 65536 packets).
+    next_index: u32,
     next_frame: u32,
 }
 
 impl Packetizer {
     pub fn new(packet_size: u32, fec_percentage: u32, min_parity: u32) -> Self {
-        Self { packet_size: packet_size as usize, fec_percentage, min_parity, next_seq: 0, next_frame: 1 }
+        Self { packet_size: packet_size as usize, fec_percentage, min_parity, next_seq: 0, next_index: 0, next_frame: 1 }
     }
 
     fn block_size(&self) -> usize {
@@ -80,13 +83,14 @@ impl Packetizer {
             let ds = end - start;
             let (ps, block_pct) = parity_for(ds, pct, self.min_parity);
             let seq_base = self.next_seq;
+            let index_base = self.next_index;
             let multi_fec_blocks = ((b as u8) << 4) | (((blocks - 1) as u8) << 6);
 
             // Data shards: NV header + payload; RTP bytes and fecInfo still zero for encoding.
             let mut shards: Vec<Vec<u8>> = Vec::with_capacity(ds + ps);
             for x in 0..ds {
                 let mut p = vec![0u8; bs];
-                let spi = (seq_base.wrapping_add(x as u16) as u32) << 8;
+                let spi = (index_base.wrapping_add(x as u32) & 0x00FF_FFFF) << 8;
                 p[16..20].copy_from_slice(&spi.to_le_bytes());
                 p[20..24].copy_from_slice(&frame_index.to_le_bytes());
                 let mut flags = FLAG_CONTAINS_PIC_DATA;
@@ -125,6 +129,7 @@ impl Packetizer {
                 p[28..32].copy_from_slice(&fec_info.to_le_bytes());
             }
             self.next_seq = seq_base.wrapping_add((ds + ps) as u16);
+            self.next_index = index_base.wrapping_add((ds + ps) as u32);
             out.extend(shards);
         }
         out
@@ -206,6 +211,27 @@ mod tests {
         assert_eq!(u16::from_be_bytes([p2[0][2], p2[0][3]]), 3);
         assert_eq!(u32::from_le_bytes(p2[0][20..24].try_into().unwrap()), 2);
         assert_eq!(p2[0][32 + 3], FRAME_TYPE_IDR);
+    }
+
+    #[test]
+    fn stream_packet_index_does_not_wrap_at_16_bits() {
+        let mut pk = Packetizer::new(1392, 20, 2);
+        let bitstream = vec![0x55u8; 100_000]; // ~73 data + parity packets per frame
+        let spi = |p: &Vec<u8>| u32::from_le_bytes(p[16..20].try_into().unwrap()) >> 8;
+        let mut last: Option<u32> = None;
+        let mut crossed = false;
+        for _ in 0..800 {
+            for p in pk.packetize(&bitstream, false, 0, 0) {
+                let (x, ds, _) = decode_fec_info(&p);
+                if x >= ds { continue; } // parity shard: bytes 16..20 hold FEC data
+                let i = spi(&p);
+                // Data indices advance by one, skipping the parity shards of the previous block.
+                if let Some(l) = last { assert!(i > l && i - l <= 40, "streamPacketIndex went {l} -> {i}"); }
+                crossed |= i > 0xFFFF;
+                last = Some(i);
+            }
+        }
+        assert!(crossed, "test must run past 65536 packets");
     }
 
     #[test]

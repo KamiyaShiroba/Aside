@@ -54,6 +54,36 @@ impl Codec {
     }
 }
 
+/// Smallest HEVC level (as level_idc = level x 30) whose Main-tier limits cover the stream.
+/// Limits from H.265 Table A.8 (Main tier MaxBR in kbit/s for Main profile).
+pub fn hevc_main_tier_level(w: u32, h: u32, fps: u32, kbps: u32) -> u32 {
+    // (level_idc, max luma picture size, max luma sample rate, Main-tier max bitrate kbps)
+    const LEVELS: &[(u32, u64, u64, u32)] = &[
+        (120, 2_228_224, 66_846_720, 12_000),      // 4
+        (123, 2_228_224, 133_693_440, 20_000),     // 4.1
+        (150, 8_912_896, 267_386_880, 25_000),     // 5
+        (153, 8_912_896, 534_773_760, 40_000),     // 5.1
+        (156, 8_912_896, 1_069_547_520, 60_000),   // 5.2
+        (180, 35_651_584, 1_069_547_520, 60_000),  // 6
+        (183, 35_651_584, 2_139_095_040, 120_000), // 6.1
+        (186, 35_651_584, 4_278_190_080, 240_000), // 6.2
+    ];
+    let pic = w as u64 * h as u64;
+    let rate = pic * fps as u64;
+    LEVELS
+        .iter()
+        .find(|(_, max_pic, max_rate, max_br)| pic <= *max_pic && rate <= *max_rate && kbps <= *max_br)
+        .map(|l| l.0)
+        .unwrap_or(186)
+}
+
+/// Default VBV size in frames (Sunshine uses a 1-frame VBV for low latency).
+pub const VBV_FRAMES: u32 = 2;
+/// Max QP while refining a static picture (lower = sharper; HEVC range 0..51).
+pub const REFINE_MAX_QP: u32 = 20;
+/// Bitrate multiplier while refining a static picture.
+pub const REFINE_BITRATE_X: u32 = 4;
+
 pub fn startup() -> Result<()> {
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }
 }
@@ -123,6 +153,9 @@ pub struct Encoder {
     transform: IMFTransform,
     events: IMFMediaEventGenerator,
     codec_api: Option<ICodecAPI>,
+    bitrate_bps: u32,
+    boosted: bool,
+    boost_logged: bool,
     provides_samples: bool,
     out_buf_size: u32,
     _manager: IMFDXGIDeviceManager,
@@ -181,6 +214,12 @@ impl Encoder {
                 set(&CODECAPI_AVEncCommonMeanBitRate, var_u32(bitrate_bps), "MeanBitRate");
                 set(&CODECAPI_AVEncMPVDefaultBPictureCount, var_u32(0), "BFrames=0");
                 set(&CODECAPI_AVEncMPVGOPSize, var_u32(fps * 60), "GOP");
+                // Cap every frame (keyframes included) to ~VBV_FRAMES frames' worth of bits.
+                // Without this, keyframes at 3200x2160 reached 2-3 MB (30-47x a frame), which
+                // overflowed the client's receive buffer and exceeded the 4 FEC blocks.
+                let vbv_frames: u32 = std::env::var("ASIDE_VBV_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(VBV_FRAMES);
+                set(&CODECAPI_AVEncCommonBufferSize, var_u32(bitrate_bps / fps.max(1) * vbv_frames), "VBV");
+                set(&CODECAPI_AVEncCommonMaxBitRate, var_u32(bitrate_bps), "MaxBitRate");
             } else {
                 applied.push("ICodecAPI unavailable".into());
             }
@@ -192,6 +231,14 @@ impl Encoder {
             out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             out_type.SetGUID(&MF_MT_SUBTYPE, &codec.subtype())?;
             out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps)?;
+            if codec == Codec::Hevc {
+                // Main profile, Main tier, with a level whose *Main-tier* limits fit. Left alone,
+                // the encoder kept level 5.1 and switched to High tier above 40 Mbps - many mobile
+                // decoders only support Main tier and rejected every keyframe (M2.5 tablet test).
+                let level = hevc_main_tier_level(w, h, fps, bitrate_bps / 1000);
+                let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8.0 as u32);
+                let _ = out_type.SetUINT32(&MF_MT_MPEG2_LEVEL, level);
+            }
             out_type.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
             out_type.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
             out_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
@@ -231,6 +278,9 @@ impl Encoder {
                 transform,
                 events,
                 codec_api,
+                bitrate_bps,
+                boosted: false,
+                boost_logged: false,
                 provides_samples,
                 out_buf_size: info.cbSize.max(4 * 1024 * 1024),
                 _manager: manager,
@@ -257,6 +307,31 @@ impl Encoder {
                 Err(e) => Err(e),
             }
         }
+    }
+
+    /// While the picture is static: allow much higher quality for the re-encoded frames
+    /// (lower max QP, higher bitrate target); `false` restores normal rate control.
+    /// Returns whether the encoder accepted the change.
+    pub fn set_quality_boost(&mut self, on: bool) -> bool {
+        if self.boosted == on {
+            return true;
+        }
+        if std::env::var("ASIDE_REFINE_BOOST").map(|v| v == "0").unwrap_or(false) {
+            return false;
+        }
+        let Some(api) = &self.codec_api else { return false };
+        let qp: u32 = std::env::var("ASIDE_REFINE_MAXQP").ok().and_then(|v| v.parse().ok()).unwrap_or(REFINE_MAX_QP);
+        let ok = unsafe {
+            let a = api.SetValue(&CODECAPI_AVEncVideoMaxQP, &var_u32(if on { qp } else { 51 })).is_ok();
+            let b = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &var_u32(if on { self.bitrate_bps.saturating_mul(REFINE_BITRATE_X) } else { self.bitrate_bps })).is_ok();
+            if !self.boost_logged {
+                tracing::info!("encoder quality boost: MaxQP {} / bitrate change {}", if a { "ok" } else { "unsupported" }, if b { "ok" } else { "unsupported" });
+                self.boost_logged = true;
+            }
+            a || b
+        };
+        self.boosted = on;
+        ok
     }
 
     /// Make the next input frame an IDR / keyframe.

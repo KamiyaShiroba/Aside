@@ -3,7 +3,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aside_media::{gpu, Codec, EncodedFrame, VideoParams, VideoPipeline};
 use aside_proto::control::{ControlEvent, ControlServer};
@@ -35,7 +35,7 @@ pub async fn run(
 
     let input = crate::input::InputThread::start();
     let mut control_up = false;
-    let mut active: Option<(VideoPipeline, tokio::task::JoinHandle<()>)> = None;
+    let mut active: Option<(VideoPipeline, std::thread::JoinHandle<()>)> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     loop {
         tokio::select! {
@@ -44,7 +44,7 @@ pub async fn run(
                 control.terminate();
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 let _ = input.tx.send(Msg::Reset);
-                if let Some((p, t)) = active.take() { t.abort(); drop(p); }
+                if let Some((p, _t)) = active.take() { drop(p); }
                 return Ok("stopped by daemon".into());
             }
             ev = ev_rx.recv() => match ev {
@@ -57,7 +57,7 @@ pub async fn run(
                 Some(ControlEvent::Input(p)) => { let _ = input.tx.send(Msg::Packet(p)); }
                 Some(ControlEvent::Disconnected) | None => {
                     let _ = input.tx.send(Msg::Reset);
-                    if let Some((p, t)) = active.take() { t.abort(); drop(p); }
+                    if let Some((p, _t)) = active.take() { drop(p); }
                     tracing::info!("client disconnected");
                     return Ok("client disconnected".into());
                 }
@@ -65,7 +65,7 @@ pub async fn run(
             _ = tick.tick() => {
                 let has_launch = launch.lock().unwrap().is_some();
                 if !has_launch {
-                    if let Some((p, t)) = active.take() { t.abort(); drop(p); tracing::info!("stream stopped (session cancelled)"); }
+                    if let Some((p, _t)) = active.take() { drop(p); tracing::info!("stream stopped (session cancelled)"); }
                     continue;
                 }
                 if active.is_none() && control_up && *state.played.lock().unwrap() {
@@ -87,7 +87,7 @@ pub async fn run(
     }
 }
 
-fn start(cfg: &StreamConfig, peer: SocketAddr, sock: Arc<UdpSocket>) -> anyhow::Result<(VideoPipeline, tokio::task::JoinHandle<()>)> {
+fn start(cfg: &StreamConfig, peer: SocketAddr, sock: Arc<UdpSocket>) -> anyhow::Result<(VideoPipeline, std::thread::JoinHandle<()>)> {
     let codec = match cfg.video_format {
         0 => Codec::H264,
         1 => Codec::Hevc,
@@ -112,29 +112,93 @@ fn start(cfg: &StreamConfig, peer: SocketAddr, sock: Arc<UdpSocket>) -> anyhow::
 
     let mut pk = Packetizer::new(cfg.packet_size, FEC_PERCENTAGE, cfg.min_required_fec_packets);
     let epoch = gpu::now_100ns();
-    let sender = tokio::spawn(async move {
-        let (mut frames, mut bytes, mut last_log) = (0u64, 0u64, std::time::Instant::now());
-        while let Some(f) = rx.recv().await {
+    // Pacing rate (like Sunshine: a frame is spread out instead of sent as one burst, which
+    // overflows Wi-Fi / client buffers at high bitrates). ASIDE_PACE_MBPS overrides.
+    let pace_mbps: f64 = std::env::var("ASIDE_PACE_MBPS").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_PACE_MBPS);
+    {
+        // Bigger send buffer so a paced frame never stalls on the socket.
+        let s = socket2::SockRef::from(&*sock);
+        let _ = s.set_send_buffer_size(SEND_BUFFER);
+        tracing::info!("video send buffer {} KB, pacing {pace_mbps} Mbps", s.send_buffer_size().unwrap_or(0) / 1024);
+    }
+    // Packetize + send on a dedicated thread (CPU work and timing stay off the async runtime).
+    let sender = std::thread::Builder::new().name("aside-video-send".into()).spawn(move || {
+        let s = socket2::SockRef::from(&*sock);
+        let dest = socket2::SockAddr::from(peer);
+        let (mut frames, mut bytes, mut last_log) = (0u64, 0u64, Instant::now());
+        let (mut worst_send_ms, mut keyframes, mut max_kb) = (0f64, 0u32, 0usize);
+        while let Some(f) = rx.blocking_recv() {
             let now = gpu::now_100ns();
             let base = if f.captured_at > 0 { f.captured_at } else { now };
             let ts = ((base - epoch).max(0) as i128 * 9 / 1000) as u32;
             let latency = ((now - base).max(0) / 1000).min(u16::MAX as i64) as u16;
-            for p in pk.packetize(&f.data, f.keyframe, ts, latency) {
-                if let Err(e) = sock.send_to(&p, peer).await {
-                    tracing::warn!("video send: {e}");
-                }
-                bytes += p.len() as u64;
-            }
+            let pkts = pk.packetize(&f.data, f.keyframe, ts, latency);
+            let t = Instant::now();
+            bytes += send_paced(&s, &dest, &pkts, pace_mbps) as u64;
+            worst_send_ms = worst_send_ms.max(t.elapsed().as_secs_f64() * 1000.0);
             frames += 1;
+            max_kb = max_kb.max(f.data.len() / 1024);
+            // Diagnostics for the high-bitrate stall: frames that span several FEC blocks.
+            let blocks = pkts.last().map(|p| (p[27] >> 6) as usize + 1).unwrap_or(1);
+            if blocks > 1 {
+                tracing::info!("multi-block frame: {:?} key={} {} KB, {} packets, {blocks} FEC blocks", f.kind, f.keyframe, f.data.len() / 1024, pkts.len());
+            }
             if f.keyframe {
-                tracing::info!("sent keyframe ({} bytes)", f.data.len());
+                keyframes += 1;
+                tracing::info!("keyframe: {} KB, {} packets", f.data.len() / 1024, pkts.len());
             }
             if last_log.elapsed() >= Duration::from_secs(5) {
                 let secs = last_log.elapsed().as_secs_f64();
-                tracing::info!("video: {:.1} fps, {:.1} Mbps on the wire", frames as f64 / secs, bytes as f64 * 8.0 / secs / 1e6);
-                (frames, bytes, last_log) = (0, 0, std::time::Instant::now());
+                tracing::info!(
+                    "video: {:.1} fps, {:.1} Mbps on the wire, {keyframes} keyframe(s), slowest frame send {worst_send_ms:.1} ms, largest frame {max_kb} KB",
+                    frames as f64 / secs,
+                    bytes as f64 * 8.0 / secs / 1e6
+                );
+                (frames, bytes, last_log, worst_send_ms, keyframes, max_kb) = (0, 0, Instant::now(), 0.0, 0, 0);
             }
         }
-    });
+    })?;
     Ok((pipeline, sender))
+}
+
+const DEFAULT_PACE_MBPS: f64 = 800.0;
+const SEND_BUFFER: usize = 4 * 1024 * 1024;
+/// Packets sent back-to-back before checking the pace (~45 KB).
+const PACE_BATCH: usize = 32;
+
+/// Sends one frame's datagrams, spreading them so the average rate stays at `mbps`.
+/// Returns the number of bytes sent.
+fn send_paced(s: &socket2::SockRef, dest: &socket2::SockAddr, pkts: &[Vec<u8>], mbps: f64) -> usize {
+    let start = Instant::now();
+    let bytes_per_sec = mbps * 1e6 / 8.0;
+    let mut sent = 0usize;
+    for batch in pkts.chunks(PACE_BATCH) {
+        for p in batch {
+            loop {
+                match s.send_to(p, dest) {
+                    Ok(_) => break,
+                    // The socket is non-blocking (shared with tokio): wait for buffer space.
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::yield_now(),
+                    Err(e) => {
+                        tracing::warn!("video send: {e}");
+                        break;
+                    }
+                }
+            }
+            sent += p.len();
+        }
+        let due = Duration::from_secs_f64(sent as f64 / bytes_per_sec);
+        loop {
+            let el = start.elapsed();
+            if el >= due {
+                break;
+            }
+            if due - el > Duration::from_micros(1500) {
+                std::thread::sleep(Duration::from_millis(1));
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+    }
+    sent
 }

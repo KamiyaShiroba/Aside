@@ -36,6 +36,18 @@ pub struct EncodedFrame {
     /// QPC (100 ns) when the captured frame arrived; for latency stats.
     pub captured_at: i64,
     pub encoded_at: i64,
+    pub kind: FrameKind,
+}
+
+/// Why a frame was encoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameKind {
+    /// New screen content.
+    New,
+    /// Same picture re-encoded right after motion stopped, to sharpen it.
+    Refine,
+    /// Same picture re-encoded to keep the stream alive while nothing changes.
+    KeepAlive,
 }
 
 /// Where the streamed picture comes from, for mapping client coordinates back to the desktop.
@@ -85,6 +97,11 @@ pub struct VideoPipeline {
 
 /// Re-encode the last frame when nothing changed for this long (keeps the stream alive).
 const REPEAT_AFTER: Duration = Duration::from_millis(1000);
+/// After the picture stops changing, re-encode the last frame this many times...
+const REFINE_FRAMES: u8 = 4;
+/// ...this long apart. Frames sent while things move are compressed hard; re-encoding the same
+/// picture lets the encoder spend the now-idle bitrate on detail (design §5.3).
+const REFINE_DELAY: Duration = Duration::from_millis(100);
 
 impl VideoPipeline {
     pub fn start(params: VideoParams, sink: impl FnMut(EncodedFrame) + Send + 'static) -> Result<Self> {
@@ -148,7 +165,7 @@ fn run(
     }
     let range = if p.full_range { Range::Full } else { Range::Limited };
     let conv = Converter::new(&dev, &ctx, cw, ch, ow, oh, p.fps, range, &ring.0.tex, &nv12)?;
-    let enc = Encoder::new(&dev, adapter.luid, p.codec, ow, oh, p.fps, p.bitrate_kbps * 1000, p.full_range)?;
+    let mut enc = Encoder::new(&dev, adapter.luid, p.codec, ow, oh, p.fps, p.bitrate_kbps * 1000, p.full_range)?;
 
     let (tx, rx) = mpsc::channel();
     let cap = Capture::start(&dev, &ctx, mon.hmonitor, ring.clone(), tx, p.fps)?;
@@ -182,8 +199,10 @@ fn run(
     let interval = Duration::from_nanos(1_000_000_000 / p.fps.max(1) as u64);
     let mut next_due = Instant::now();
     let mut pending: Option<crate::capture::CapturedFrame> = None;
-    let mut inflight: HashMap<i64, i64> = HashMap::new();
+    let mut inflight: HashMap<i64, (i64, FrameKind)> = HashMap::new();
     let mut last_sample_time = -1i64;
+    let mut refines_left = 0u8;
+    let mut recent: std::collections::VecDeque<Instant> = std::collections::VecDeque::new();
 
     while !stop.load(Ordering::Acquire) {
         while let Some(ev) = enc.poll_event()? {
@@ -191,8 +210,8 @@ fn run(
                 Event::NeedInput => need_input += 1,
                 Event::HaveOutput => {
                     if let Some(f) = enc.take_output()? {
-                        let captured_at = inflight.remove(&f.sample_time).unwrap_or(0);
-                        sink(EncodedFrame { data: f.data, keyframe: f.keyframe, captured_at, encoded_at: now_100ns() });
+                        let (captured_at, kind) = inflight.remove(&f.sample_time).unwrap_or((0, FrameKind::New));
+                        sink(EncodedFrame { data: f.data, keyframe: f.keyframe, captured_at, encoded_at: now_100ns(), kind });
                     }
                 }
                 Event::Other(_) => {}
@@ -208,22 +227,41 @@ fn run(
             }
         }
 
-        // Deadline pacing: one frame per `interval` on average, early by up to a quarter interval.
+        // Deadline pacing: one frame per `interval` on average, early by up to a quarter interval,
+        // and never more than `fps` frames in any 1 s window (the client's decoder queue backs up
+        // if we exceed the negotiated rate; we measured 60.6 fps before a client stall).
         let now_i = Instant::now();
-        let paced = now_i + interval / 4 >= next_due;
+        while recent.front().is_some_and(|t| now_i.duration_since(*t) >= Duration::from_secs(1)) {
+            recent.pop_front();
+        }
+        let paced = now_i + interval / 4 >= next_due && recent.len() < p.fps.max(1) as usize;
         let mut fed = false;
         if need_input > 0 && paced {
             if let Some(cf) = pending.take() {
+                // Motion again: back to normal rate control before encoding new content.
+                enc.set_quality_boost(false);
                 conv.convert(cf.slot, next_nv12)?;
                 ring.0.release(cf.slot);
-                feed(&enc, &idr, &nv12[next_nv12], cf.arrived - t0, frame_dur, &mut last_sample_time, &mut inflight, cf.arrived)?;
+                feed(&enc, &idr, &nv12[next_nv12], cf.arrived - t0, frame_dur, &mut last_sample_time, &mut inflight, cf.arrived, FrameKind::New)?;
                 last_nv12 = Some(next_nv12);
                 next_nv12 = (next_nv12 + 1) % nv12.len();
+                refines_left = REFINE_FRAMES;
                 fed = true;
             } else if let Some(i) = last_nv12 {
-                if last_feed.elapsed() >= REPEAT_AFTER || idr.load(Ordering::Acquire) {
+                let idle = last_feed.elapsed();
+                let kind = if refines_left > 0 && idle >= REFINE_DELAY {
+                    refines_left -= 1;
+                    // Static picture: spend the idle bandwidth on detail.
+                    enc.set_quality_boost(true);
+                    Some(FrameKind::Refine)
+                } else if idle >= REPEAT_AFTER || idr.load(Ordering::Acquire) {
+                    Some(FrameKind::KeepAlive)
+                } else {
+                    None
+                };
+                if let Some(kind) = kind {
                     let now = now_100ns();
-                    feed(&enc, &idr, &nv12[i], now - t0, frame_dur, &mut last_sample_time, &mut inflight, now)?;
+                    feed(&enc, &idr, &nv12[i], now - t0, frame_dur, &mut last_sample_time, &mut inflight, now, kind)?;
                     fed = true;
                 }
             }
@@ -231,11 +269,26 @@ fn run(
         if fed {
             need_input -= 1;
             last_feed = Instant::now();
+            recent.push_back(last_feed);
             // Advance the schedule; if we fell behind (static screen, stall), restart from now.
             next_due = (next_due + interval).max(last_feed - interval / 2);
+        } else if inflight.is_empty() && pending.is_none() {
+            // Nothing to encode or collect: sleep until a new frame arrives or the next
+            // refine / keep-alive is due. Wakes immediately on new content (no added latency).
+            let idle = last_feed.elapsed();
+            let next = if refines_left > 0 { REFINE_DELAY } else { REPEAT_AFTER };
+            // Capped at 5 ms so a keyframe request (IDR flag) is noticed quickly.
+            let wait = next.saturating_sub(idle).clamp(Duration::from_millis(1), Duration::from_millis(5));
+            if let Ok(cf) = rx.recv_timeout(wait) {
+                pending = Some(cf);
+            }
         } else {
+            // Waiting for the encoder (or for the pacing slot): poll briefly.
             std::thread::sleep(Duration::from_micros(500));
         }
+    }
+    if let Some(cf) = pending.take() {
+        ring.0.release(cf.slot);
     }
     cap.stop();
     enc.shutdown();
@@ -251,8 +304,9 @@ fn feed(
     mut sample_time: i64,
     dur: i64,
     last: &mut i64,
-    inflight: &mut HashMap<i64, i64>,
+    inflight: &mut HashMap<i64, (i64, FrameKind)>,
     captured_at: i64,
+    kind: FrameKind,
 ) -> Result<()> {
     if sample_time <= *last {
         sample_time = *last + 1;
@@ -261,7 +315,7 @@ fn feed(
     if idr.swap(false, Ordering::AcqRel) && !enc.force_keyframe() {
         tracing::warn!("encoder refused forced keyframe");
     }
-    inflight.insert(sample_time, captured_at);
+    inflight.insert(sample_time, (captured_at, kind));
     enc.feed(tex, sample_time, dur)?;
     Ok(())
 }

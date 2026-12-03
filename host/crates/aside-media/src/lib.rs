@@ -7,11 +7,21 @@ pub mod gpu;
 pub mod pipeline;
 
 pub use encode::Codec;
-pub use pipeline::{EncodedFrame, Geometry, VideoParams, VideoPipeline};
+pub use pipeline::{EncodedFrame, FrameKind, Geometry, VideoParams, VideoPipeline};
 
 #[cfg(test)]
 mod tests {
     use super::Geometry;
+
+    #[test]
+    fn hevc_level_stays_main_tier() {
+        use crate::encode::hevc_main_tier_level as l;
+        assert_eq!(l(1920, 1080, 60, 16_000), 123); // 4.1
+        assert_eq!(l(3200, 2160, 60, 20_000), 153); // 5.1
+        assert_eq!(l(3200, 2160, 60, 50_000), 156); // 5.2 (5.1 Main tops out at 40 Mbps)
+        assert_eq!(l(3200, 2160, 60, 100_000), 183); // 6.1
+        assert_eq!(l(3200, 2160, 120, 50_000), 156); // 5.2 covers ~830 M samples/s
+    }
 
     #[test]
     fn map_with_pillarbox() {
