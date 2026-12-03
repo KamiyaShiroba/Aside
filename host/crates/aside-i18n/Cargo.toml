@@ -1,0 +1,19 @@
+[package]
+name = "aside-i18n"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Aside UI text: Fluent (.ftl) bundles embedded at build time, with language fallback"
+
+[dependencies]
+fluent-bundle = "0.16"
+unic-langid = "0.9"
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.61.3"
+features = ["Win32_Globalization"]
+
+[dev-dependencies]
+fluent-syntax = "0.12"

@@ -22,6 +22,9 @@ pub struct PairedClient {
     /// (PIN / QR), so new pairings are trusted; the user can revoke it later.
     #[serde(default = "default_true")]
     pub trusted: bool,
+    /// Show the screen only; input from this device is ignored.
+    #[serde(default)]
+    pub view_only: bool,
 }
 
 impl PairedClient {
@@ -85,6 +88,14 @@ impl ClientStore {
         let mut v = self.clients.lock().unwrap();
         let Some(c) = v.iter_mut().find(|c| c.cert_der_hex == cert_der_hex) else { return Ok(false) };
         c.trusted = trusted;
+        self.save(&v)?;
+        Ok(true)
+    }
+
+    pub fn set_view_only(&self, cert_der_hex: &str, view_only: bool) -> Result<bool> {
+        let mut v = self.clients.lock().unwrap();
+        let Some(c) = v.iter_mut().find(|c| c.cert_der_hex == cert_der_hex) else { return Ok(false) };
+        c.view_only = view_only;
         self.save(&v)?;
         Ok(true)
     }

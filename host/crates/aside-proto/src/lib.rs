@@ -2,6 +2,7 @@
 
 pub mod clients;
 pub mod control;
+pub mod daemon_api;
 pub mod fec;
 pub mod video;
 pub mod http;
@@ -13,3 +14,4 @@ pub mod nvhttp;
 pub mod pairing;
 pub mod rtsp;
 pub mod session;
+pub mod settings;

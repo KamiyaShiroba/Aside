@@ -1,0 +1,112 @@
+# Aside UI text (English). Shared by the daemon and the settings app.
+
+-brand = Aside
+
+## Tray
+tray-idle = Idle
+tray-connected = Connected
+tray-error = Error
+tray-menu-disconnect = Disconnect all
+tray-menu-devices = Paired devices
+tray-menu-no-devices = (No paired devices yet)
+tray-menu-trusted = Trust this device (don't ask when it connects)
+tray-menu-unpair = Unpair…
+tray-menu-untrusted = untrusted
+tray-menu-recall = Bring back windows from the virtual display
+tray-menu-settings = Settings…
+tray-menu-logs = Open log folder
+tray-menu-quit = Quit { -brand }
+
+## Notifications
+notify-connected = Tablet connected
+notify-disconnected = Tablet disconnected
+notify-session-failed = Couldn't start streaming
+notify-mode-added = Virtual display resolution added
+notify-mode-added-body = { $mode } is now available for the virtual display. You can switch to it in Windows display settings.
+notify-trust-changed = Device trust updated
+notify-trusted = { $device }: trusted
+notify-untrusted = { $device }: not trusted, you'll be asked next time it connects
+notify-unpaired = Unpaired
+notify-recall-title = Bring back windows
+notify-no-virtual-display = No virtual display found.
+notify-recalled = { $count ->
+    [0] There are no windows on the virtual display.
+    [one] Moved 1 window to the main display. It goes back when the tablet reconnects.
+   *[other] Moved { $count } windows to the main display. They go back when the tablet reconnects.
+}
+notify-hotkey-failed = Couldn't register { $hotkey }
+notify-hotkey-failed-body = Another app may be using it. You can pick a different shortcut in Settings.
+
+## Dialogs
+dialog-already-running = { -brand } is already running (see its icon in the notification area).
+dialog-pin-title = { -brand } - Pairing request
+dialog-pin-prompt = "{ $device }" ({ $addr }) wants to pair.
+    Enter the 4-digit PIN shown on the tablet:
+dialog-pin-ok = Pair
+dialog-cancel = Cancel
+dialog-connect-title = { -brand } - Connection request
+dialog-connect-prompt = The untrusted device "{ $device }" ({ $addr }) wants to connect.
+    Allow it to use this PC as a second screen? It will be denied in { $seconds } seconds.
+dialog-allow-once = Allow once
+dialog-allow-trust = Allow and trust
+dialog-deny = Deny
+dialog-confirm-unpair = Unpair "{ $device }"?
+
+    The device will have to pair again with a PIN before it can connect.
+
+## Settings app
+settings-title = { -brand } Settings
+settings-nav-devices = Devices
+settings-nav-display = Display
+settings-nav-input = Input
+settings-nav-shortcuts = Shortcuts
+settings-nav-general = General
+settings-group-devices = Devices
+settings-nav-paired = Paired devices
+settings-group-preferences = Preferences
+settings-window-minimize = Minimize
+settings-window-maximize = Maximize
+settings-window-restore = Restore down
+settings-window-close = Close
+settings-pair-banner-title = Add a tablet
+settings-pair-banner-body = Open { -brand } on the tablet, pick this PC, then type the PIN it shows here. You need to be at this PC to pair.
+settings-device-group-tablets = Tablets { $count }
+settings-device-back = Back
+settings-device-untrusted = Not trusted
+settings-device-details = Device details
+settings-daemon-offline = Can't reach the { -brand } background service. Start { -brand } from the Start menu first.
+settings-retry = Retry
+settings-saved = Saved
+
+settings-devices-empty = No paired devices yet. Open { -brand } on your tablet and pick this PC to pair.
+settings-device-paired-at = Paired { $date }
+settings-device-connected = Connected
+settings-device-trusted = Trust this device
+    .hint = Trusted devices connect without asking
+settings-device-view-only = View only
+    .hint = Show the screen but ignore touch, pen and keyboard from the tablet (applies on next connection)
+settings-device-unpair = Unpair
+settings-device-unpair-confirm = Unpair "{ $device }"? It will have to pair again to connect.
+
+settings-mouse-guard = Keep the mouse off the virtual display while disconnected
+    .hint = The virtual display stays when the tablet is gone; this stops the pointer from getting lost on it
+
+settings-trackpad-speed = Trackpad speed
+    .hint = Pointer speed when the tablet is used as a trackpad (applies on next connection)
+settings-pen-cursor = While the pen hovers, show
+    .system = The mouse cursor
+    .windows-pen = The Windows pen cursor
+    .hidden = Nothing
+    .hint = Applies on next connection
+
+settings-shortcut-recall = Bring back windows from the virtual display
+    .hint = Moves its windows to the main display; they go back when the tablet reconnects
+settings-shortcut-record = Record
+settings-shortcut-recording = Press a key combination…
+settings-shortcut-disabled = Not set
+settings-shortcut-clear = Clear
+settings-shortcut-failed = Couldn't register this shortcut; another app may be using it.
+
+settings-language = Language
+settings-language-auto = Same as Windows
+settings-version = Version { $version }

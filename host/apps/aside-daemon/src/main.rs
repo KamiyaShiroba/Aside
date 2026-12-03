@@ -19,6 +19,7 @@ use rsa::pkcs8::EncodePrivateKey;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 
+mod api;
 mod desktop;
 mod sessions;
 mod strings;
@@ -68,6 +69,17 @@ fn message_box(text: &str) {
     }
 }
 
+/// Starts the settings app (next to this exe; it is single-instance itself).
+fn open_settings() {
+    let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("aside-settings.exe")));
+    let exe = std::env::var_os("ASIDE_SETTINGS_EXE").map(Into::into).or(exe);
+    match exe.map(|p| std::process::Command::new(&p).spawn().map_err(|e| (p, e))) {
+        Some(Ok(_)) => {}
+        Some(Err((p, e))) => tracing::error!("could not start {}: {e}", p.display()),
+        None => tracing::error!("settings app not found"),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Physical pixels everywhere (virtual display rectangle, mouse guard, window recall, dialogs).
@@ -77,7 +89,7 @@ async fn main() -> Result<()> {
     }
     let log_dir = init_logging();
     if !single_instance() {
-        message_box(strings::ALREADY_RUNNING);
+        message_box(&strings::s("dialog-already-running"));
         return Ok(());
     }
     if let Err(e) = run(log_dir).await {
@@ -93,6 +105,8 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
     let dir = data_dir("devhost");
     let identity = Arc::new(Identity::load_or_create(&dir)?);
     let clients = Arc::new(ClientStore::load(dir.join("paired.json"))?);
+    let settings = Arc::new(aside_proto::settings::SettingsStore::load(dir.join("settings.json")));
+    aside_i18n::set_language(settings.get().language.as_deref());
     let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Aside".into());
     tracing::info!("host {hostname}, uniqueid {}, data in {}", identity.unique_id, dir.display());
     for c in clients.list() {
@@ -111,6 +125,14 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
 
     let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<TrayEvent>();
     let tray = Tray::start(tray_tx);
+    let api = api::Api::new(settings.clone(), clients.clone(), tray.clone());
+    api.apply(&settings.get()).await;
+    tokio::spawn(async move {
+        // Streaming still works without it; only the settings app can't connect.
+        if let Err(e) = api::serve(api).await {
+            tracing::error!("settings API stopped: {e:#}");
+        }
+    });
 
     let codecs = SCM_H264 | SCM_HEVC;
     let cfg = HostConfig { hostname: hostname.clone(), http_port: 47989, https_port: 47984, codec_support: codecs };
@@ -136,7 +158,7 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
 
     // Starts / stops aside-session processes.
     let (mgr_tx, mgr_rx) = mpsc::unbounded_channel::<ManagerCmd>();
-    let mut manager = tokio::spawn(sessions::run(nv.stream.clone(), state.clone(), bind, clients.clone(), tray.clone(), mgr_rx));
+    let mut manager = tokio::spawn(sessions::run(nv.stream.clone(), state.clone(), bind, clients.clone(), settings.clone(), tray.clone(), mgr_rx));
 
     // Connection requests from untrusted devices -> "allow?" dialog (design §11.2).
     let mut approve_rx = nv.approval_requests();
@@ -194,19 +216,20 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
             r = &mut manager => { r??; break; }
             ev = tray_rx.recv() => match ev {
                 Some(TrayEvent::DisconnectAll) => { let _ = mgr_tx.send(ManagerCmd::DisconnectAll); }
+                Some(TrayEvent::OpenSettings) => open_settings(),
                 Some(TrayEvent::OpenLogs) => { let _ = std::process::Command::new("explorer").arg(&log_dir).spawn(); }
                 Some(TrayEvent::SetTrusted(id, trusted)) => {
                     let name = clients.list().into_iter().find(|c| c.cert_der_hex == id).map(|c| c.name).unwrap_or_default();
                     if clients.set_trusted(&id, trusted).unwrap_or(false) {
                         tracing::info!("{name}: trusted = {trusted}");
-                        tray.send(TrayCmd::Notify { title: strings::NOTIFY_TRUST_CHANGED.into(), body: format!("{name}: {}", if trusted { "已信任" } else { "未信任，下次连接时会询问" }) });
+                        tray.send(TrayCmd::Notify { title: strings::s("notify-trust-changed").into(), body: strings::trust_changed(&name, trusted) });
                     }
                 }
                 Some(TrayEvent::Unpair(id)) => {
                     let name = clients.list().into_iter().find(|c| c.cert_der_hex == id).map(|c| c.name).unwrap_or_default();
                     if clients.unpair(&id).unwrap_or(false) {
                         tracing::info!("unpaired {name}");
-                        tray.send(TrayCmd::Notify { title: strings::NOTIFY_UNPAIRED.into(), body: name });
+                        tray.send(TrayCmd::Notify { title: strings::s("notify-unpaired").into(), body: name });
                     }
                 }
                 Some(TrayEvent::Quit) | None => {

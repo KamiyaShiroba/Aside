@@ -1,0 +1,40 @@
+[package]
+name = "aside-settings"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Aside settings window (Tauri). Opened from the tray on demand; exits when closed."
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+aside-proto = { path = "../../crates/aside-proto" }
+tauri = { version = "2", features = [] }
+tauri-plugin-single-instance = "2"
+serde_json.workspace = true
+tokio.workspace = true
+
+[features]
+# Serve the built UI (ui/dist) from the exe. `npm --prefix ui run build` first;
+# `npx tauri dev` (dev server, hot reload) builds with --no-default-features.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[target.'cfg(windows)'.dependencies]
+windows-numerics = "0.2"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.61.3"
+features = [
+    "Foundation_Numerics",
+    "System",
+    "UI",
+    "UI_Composition",
+    "UI_Composition_Desktop",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Composition",
+]

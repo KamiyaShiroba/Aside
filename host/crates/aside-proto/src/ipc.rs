@@ -15,6 +15,23 @@ pub struct SessionStart {
     pub stream: StreamConfig,
     /// Address to bind the video (47998) and control (47999) ports on.
     pub bind: IpAddr,
+    #[serde(default)]
+    pub input: InputOptions,
+}
+
+/// Per-connection input behaviour, from the settings and the device entry.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InputOptions {
+    /// Ignore all input from the device.
+    pub view_only: bool,
+    pub trackpad_speed: f32,
+    pub pen_cursor: crate::settings::PenCursorSetting,
+}
+
+impl Default for InputOptions {
+    fn default() -> Self {
+        Self { view_only: false, trackpad_speed: 1.0, pen_cursor: Default::default() }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

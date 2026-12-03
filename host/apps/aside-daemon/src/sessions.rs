@@ -113,6 +113,7 @@ pub async fn run(
     state: Arc<StreamState>,
     bind: IpAddr,
     clients: Arc<ClientStore>,
+    settings: Arc<aside_proto::settings::SettingsStore>,
     tray: Tray,
     mut cmds: mpsc::UnboundedReceiver<ManagerCmd>,
 ) -> Result<()> {
@@ -143,17 +144,17 @@ pub async fn run(
                         SessionEvent::ControlConnected { peer } => {
                             tracing::info!("session: control connected ({peer})");
                             status.set(|s| { s.error = None; if !s.connected.contains(&device) { s.connected.push(device.clone()); } });
-                            status.notify(s::NOTIFY_CONNECTED, &device);
+                            status.notify(&s::s("notify-connected"), &device);
                         }
                         SessionEvent::Streaming { description } => tracing::info!("session: streaming {description}"),
                         SessionEvent::Ended { reason } => {
                             tracing::info!("session: ended ({reason})");
                             if reason.starts_with("error") {
                                 status.set(|s| { s.connected.retain(|d| d != &device); s.error = Some(reason.clone()); });
-                                status.notify(s::NOTIFY_SESSION_FAILED, &reason);
+                                status.notify(&s::s("notify-session-failed"), &reason);
                             } else {
                                 status.set(|s| s.connected.retain(|d| d != &device));
-                                status.notify(s::NOTIFY_DISCONNECTED, &device);
+                                status.notify(&s::s("notify-disconnected"), &device);
                             }
                         }
                     }
@@ -205,25 +206,27 @@ pub async fn run(
         // ourselves - that stays the user's choice in Windows settings (design §7.1).
         match crate::vdd::ensure_mode(stream.width, stream.height, stream.fps) {
             Ok(true) => {
-                status.notify(s::NOTIFY_MODE_ADDED, &s::mode_added(stream.width, stream.height, stream.fps));
+                status.notify(&s::s("notify-mode-added"), &s::mode_added(stream.width, stream.height, stream.fps));
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
             Ok(false) => {}
             Err(e) => tracing::warn!("could not update the virtual display modes: {e:#}"),
         }
-        let device = launch
-            .client_cert_der
-            .as_deref()
-            .and_then(|c| clients.is_paired_cert(c))
-            .map(|c| c.name)
-            .unwrap_or_else(|| launch.client_ip.to_string());
-        let start = SessionStart { launch, stream, bind };
+        let paired = launch.client_cert_der.as_deref().and_then(|c| clients.is_paired_cert(c));
+        let device = paired.as_ref().map(|c| c.name.clone()).unwrap_or_else(|| launch.client_ip.to_string());
+        let cfg = settings.get();
+        let input = aside_proto::ipc::InputOptions {
+            view_only: paired.as_ref().is_some_and(|c| c.view_only),
+            trackpad_speed: cfg.trackpad_speed,
+            pen_cursor: cfg.pen_cursor,
+        };
+        let start = SessionStart { launch, stream, bind, input };
         match spawn(&start, device, ev_tx.clone()).await {
             Ok(r) => running = Some(r),
             Err(e) => {
                 tracing::error!("could not start session: {e:#}");
                 status.set(|s| s.error = Some(format!("{e:#}")));
-                status.notify(s::NOTIFY_SESSION_FAILED, &format!("{e:#}"));
+                status.notify(&s::s("notify-session-failed"), &format!("{e:#}"));
             }
         }
     }

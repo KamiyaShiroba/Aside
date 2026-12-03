@@ -59,7 +59,7 @@ fn main() -> Result<()> {
 
         let video_sock = Arc::new(UdpSocket::bind(SocketAddr::new(start.bind, VIDEO_PORT)).await?);
         tokio::spawn(serve_pings(video_sock.clone(), launch.clone(), state.clone(), true));
-        stream::run(launch, state, video_sock, SocketAddr::new(start.bind, CONTROL_PORT), shutdown_rx, emit).await
+        stream::run(launch, state, video_sock, SocketAddr::new(start.bind, CONTROL_PORT), shutdown_rx, start.input.clone(), emit).await
     });
     let reason = match reason {
         Ok(r) => r,

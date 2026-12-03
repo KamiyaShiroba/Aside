@@ -414,9 +414,11 @@ impl NvHttp {
                         unique_id: uid.clone(),
                         cert_pem: sess.client_cert_pem.clone(),
                         cert_der_hex: hex::encode(&sess.client_cert_der),
-                        paired_at: format!("{:?}", std::time::SystemTime::now()),
+                        // Unix seconds (the settings app formats it).
+                        paired_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0).to_string(),
                         // Pairing needs the PIN typed on this PC, i.e. the user is here.
                         trusted: true,
+                        view_only: false,
                     };
                     if let Err(e) = self.clients.add(rec) {
                         tracing::error!("saving paired client failed: {e}");

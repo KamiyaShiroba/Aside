@@ -19,12 +19,14 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::desktop;
 use crate::strings as s;
 use aside_proto::nvhttp::Approval;
+use aside_proto::settings::Hotkey;
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_CMD: u32 = WM_APP + 2;
 const ID_DISCONNECT: usize = 10;
 const ID_LOGS: usize = 20;
 const ID_RECALL: usize = 30;
+const ID_SETTINGS: usize = 40;
 const ID_DEVICE_BASE: usize = 1000;
 const ID_QUIT: usize = 99;
 
@@ -54,6 +56,9 @@ pub enum TrayCmd {
     /// An untrusted device wants to connect.
     AskConnect { device: String, addr: String, reply: oneshot::Sender<Approval> },
     Devices(Vec<DeviceEntry>),
+    /// Mouse guard and the recall shortcut. Reply: whether the shortcut was registered
+    /// (true when it is disabled).
+    Apply { mouse_guard: bool, recall: Option<Hotkey>, reply: oneshot::Sender<bool> },
     Quit,
 }
 
@@ -63,6 +68,7 @@ pub enum TrayEvent {
     OpenLogs,
     SetTrusted(String, bool),
     Unpair(String),
+    OpenSettings,
     Quit,
 }
 
@@ -70,6 +76,8 @@ pub enum TrayEvent {
 pub struct Tray {
     hwnd: isize,
     queue: Arc<Mutex<VecDeque<TrayCmd>>>,
+    /// Last state sent, readable from other threads (settings app: who is connected).
+    last_state: Arc<Mutex<TrayState>>,
 }
 
 impl Tray {
@@ -82,14 +90,28 @@ impl Tray {
             .spawn(move || run(q, events, tx))
             .expect("tray thread");
         let hwnd = rx.recv().expect("tray window");
-        Tray { hwnd, queue }
+        Tray { hwnd, queue, last_state: Default::default() }
     }
 
     pub fn send(&self, cmd: TrayCmd) {
+        if let TrayCmd::State(st) = &cmd {
+            *self.last_state.lock().unwrap() = st.clone();
+        }
         self.queue.lock().unwrap().push_back(cmd);
         unsafe {
             let _ = PostMessageW(Some(HWND(self.hwnd as _)), WM_CMD, WPARAM(0), LPARAM(0));
         }
+    }
+
+    pub fn state(&self) -> TrayState {
+        self.last_state.lock().unwrap().clone()
+    }
+
+    /// Returns whether the shortcut could be registered.
+    pub async fn apply(&self, mouse_guard: bool, recall: Option<Hotkey>) -> bool {
+        let (reply, rx) = oneshot::channel();
+        self.send(TrayCmd::Apply { mouse_guard, recall, reply });
+        rx.await.unwrap_or(false)
     }
 
     pub async fn ask_pin(&self, device: String, addr: String) -> Option<String> {
@@ -114,6 +136,8 @@ struct Inner {
     taskbar_created: u32,
     /// "Keep the mouse out of the virtual display while disconnected" (default on).
     guard_enabled: bool,
+    /// Label of the registered recall shortcut (shown in the menu).
+    recall_label: Option<String>,
     vd: Option<desktop::VirtualDisplay>,
     devices: Vec<DeviceEntry>,
 }
@@ -150,11 +174,45 @@ fn refresh_virtual_display() {
 unsafe fn recall() {
     let vd = INNER.with(|i| i.borrow().as_ref().and_then(|x| x.vd));
     let Some(vd) = vd else {
-        notify(s::RECALL_TITLE, s::NO_VIRTUAL_DISPLAY);
+        notify(&s::s("notify-recall-title"), &s::s("notify-no-virtual-display"));
         return;
     };
     let n = desktop::recall_windows(&vd);
-    notify(s::RECALL_TITLE, &s::recalled(n));
+    notify(&s::s("notify-recall-title"), &s::recalled(n));
+}
+
+/// (Re)registers the recall shortcut and updates the mouse guard. Returns false if the shortcut
+/// could not be registered (taken by another app) - the user is told by a notification.
+unsafe fn apply_settings(mouse_guard: bool, recall: Option<Hotkey>) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let Some(hwnd) = INNER.with(|i| i.borrow().as_ref().map(|x| x.hwnd)) else { return false };
+    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_RECALL);
+    let mut label = None;
+    let mut ok = true;
+    if let Some(h) = recall.as_ref() {
+        let mut m = MOD_NOREPEAT;
+        for (on, f) in [(h.ctrl, MOD_CONTROL), (h.alt, MOD_ALT), (h.shift, MOD_SHIFT), (h.win, MOD_WIN)] {
+            if on {
+                m |= f;
+            }
+        }
+        match h.vk() {
+            Some(vk) if RegisterHotKey(Some(hwnd), HOTKEY_RECALL, m, vk).is_ok() => label = Some(h.label()),
+            _ => {
+                ok = false;
+                tracing::warn!("could not register the recall shortcut {} - already in use?", h.label());
+                notify(&s::t("notify-hotkey-failed", &[("hotkey", h.label().into())]), &s::s("notify-hotkey-failed-body"));
+            }
+        }
+    }
+    INNER.with(|i| {
+        if let Some(inner) = i.borrow_mut().as_mut() {
+            inner.guard_enabled = mouse_guard;
+            inner.recall_label = label;
+        }
+    });
+    apply_guard();
+    ok
 }
 
 thread_local! {
@@ -182,18 +240,15 @@ fn run(queue: Arc<Mutex<VecDeque<TrayCmd>>>, events: mpsc::UnboundedSender<TrayE
             .expect("tray window");
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
         let icon = make_icon(&TrayState::default());
-        let guard_enabled = std::env::var("ASIDE_MOUSE_GUARD").map(|v| v != "0").unwrap_or(true);
+        // Until the daemon applies the settings (right after start).
+        let guard_enabled = false;
         INNER.with(|i| {
-            *i.borrow_mut() = Some(Inner { hwnd, queue, events, state: TrayState::default(), icon, taskbar_created, guard_enabled, vd: None, devices: Vec::new() });
+            *i.borrow_mut() = Some(Inner { hwnd, queue, events, state: TrayState::default(), icon, taskbar_created, guard_enabled, recall_label: None, vd: None, devices: Vec::new() });
         });
         add_icon();
         refresh_virtual_display();
         desktop::refresh_fullscreen_state();
         let _ = SetTimer(Some(hwnd), TIMER_FULLSCREEN, 500, None);
-        use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT};
-        if RegisterHotKey(Some(hwnd), HOTKEY_RECALL, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, b'A' as u32).is_err() {
-            tracing::warn!("could not register the recall hotkey (Ctrl+Alt+Shift+A) - already in use?");
-        }
         let _ = ready.send(hwnd.0 as isize);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -212,11 +267,11 @@ fn run(queue: Arc<Mutex<VecDeque<TrayCmd>>>, events: mpsc::UnboundedSender<TrayE
 
 fn tooltip(st: &TrayState) -> String {
     if let Some(e) = &st.error {
-        return format!("Aside - {}: {e}", s::ERROR);
+        return format!("Aside - {}: {e}", &s::s("tray-error"));
     }
     match st.connected.len() {
-        0 => format!("Aside - {}", s::IDLE),
-        _ => format!("Aside - {}: {}", s::CONNECTED, st.connected.join(", ")),
+        0 => format!("Aside - {}", &s::s("tray-idle")),
+        _ => format!("Aside - {}: {}", &s::s("tray-connected"), st.connected.join(", ")),
     }
 }
 
@@ -285,18 +340,18 @@ fn wz(s: &str) -> Vec<u16> {
 unsafe fn devices_submenu(devices: &[DeviceEntry]) -> Option<HMENU> {
     let sub = CreatePopupMenu().ok()?;
     if devices.is_empty() {
-        let t = wz(s::NO_DEVICES);
+        let t = wz(&s::s("tray-menu-no-devices"));
         let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, PCWSTR(t.as_ptr()));
         return Some(sub);
     }
     for (i, d) in devices.iter().enumerate() {
         let Ok(dev) = CreatePopupMenu() else { continue };
-        let trust = wz(s::MENU_TRUSTED);
+        let trust = wz(&s::s("tray-menu-trusted"));
         let flags = if d.trusted { MF_STRING | MF_CHECKED } else { MF_STRING | MF_UNCHECKED };
         let _ = AppendMenuW(dev, flags, ID_DEVICE_BASE + 2 * i, PCWSTR(trust.as_ptr()));
-        let unpair = wz(s::MENU_UNPAIR);
+        let unpair = wz(&s::s("tray-menu-unpair"));
         let _ = AppendMenuW(dev, MF_STRING, ID_DEVICE_BASE + 2 * i + 1, PCWSTR(unpair.as_ptr()));
-        let label = wz(&if d.trusted { d.name.clone() } else { format!("{} ({})", d.name, s::UNTRUSTED) });
+        let label = wz(&if d.trusted { d.name.clone() } else { format!("{} ({})", d.name, &s::s("tray-menu-untrusted")) });
         let _ = AppendMenuW(sub, MF_POPUP, dev.0 as usize, PCWSTR(label.as_ptr()));
     }
     Some(sub)
@@ -312,19 +367,25 @@ unsafe fn show_menu(hwnd: HWND) {
     let header: Vec<u16> = tooltip(&st).encode_utf16().chain([0]).collect();
     let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 1, PCWSTR(header.as_ptr()));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-    let dis: Vec<u16> = s::MENU_DISCONNECT.encode_utf16().chain([0]).collect();
+    let dis: Vec<u16> = s::s("tray-menu-disconnect").encode_utf16().chain([0]).collect();
     let dis_flags = if st.connected.is_empty() { MF_STRING | MF_GRAYED } else { MF_STRING };
     let _ = AppendMenuW(menu, dis_flags, ID_DISCONNECT, PCWSTR(dis.as_ptr()));
     if let Some(sub) = devices_submenu(&devices) {
-        let t = wz(s::MENU_DEVICES);
+        let t = wz(&s::s("tray-menu-devices"));
         let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr()));
     }
-    let recall_text: Vec<u16> = s::MENU_RECALL.encode_utf16().chain([0]).collect();
+    let recall_label = INNER.with(|i| i.borrow().as_ref().and_then(|x| x.recall_label.clone()));
+    let recall_text = wz(&match recall_label {
+        Some(k) => format!("{}\t{k}", s::s("tray-menu-recall")),
+        None => s::s("tray-menu-recall"),
+    });
     let _ = AppendMenuW(menu, MF_STRING, ID_RECALL, PCWSTR(recall_text.as_ptr()));
-    let logs: Vec<u16> = s::MENU_LOGS.encode_utf16().chain([0]).collect();
+    let settings = wz(&s::s("tray-menu-settings"));
+    let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, PCWSTR(settings.as_ptr()));
+    let logs: Vec<u16> = s::s("tray-menu-logs").encode_utf16().chain([0]).collect();
     let _ = AppendMenuW(menu, MF_STRING, ID_LOGS, PCWSTR(logs.as_ptr()));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-    let quit: Vec<u16> = s::MENU_QUIT.encode_utf16().chain([0]).collect();
+    let quit: Vec<u16> = s::s("tray-menu-quit").encode_utf16().chain([0]).collect();
     let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, PCWSTR(quit.as_ptr()));
 
     let mut pt = POINT::default();
@@ -354,6 +415,7 @@ unsafe fn show_menu(hwnd: HWND) {
     let ev = match cmd.0 as usize {
         ID_DISCONNECT => Some(TrayEvent::DisconnectAll),
         ID_LOGS => Some(TrayEvent::OpenLogs),
+        ID_SETTINGS => Some(TrayEvent::OpenSettings),
         ID_QUIT => Some(TrayEvent::Quit),
         _ => None,
     };
@@ -382,6 +444,10 @@ unsafe fn drain_commands() {
                     inner.devices = list;
                 }
             }),
+            TrayCmd::Apply { mouse_guard, recall, reply } => {
+                let ok = apply_settings(mouse_guard, recall);
+                let _ = reply.send(ok);
+            }
             TrayCmd::Quit => PostQuitMessage(0),
         }
     }
@@ -563,7 +629,7 @@ unsafe fn ask_pin_dialog(device: &str, addr: &str) -> Option<String> {
     let sc = |v: i32| v * dpi / 96;
     let (w, h) = (sc(380), sc(190));
     let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-    let title: Vec<u16> = s::PIN_TITLE.encode_utf16().chain([0]).collect();
+    let title: Vec<u16> = s::s("dialog-pin-title").encode_utf16().chain([0]).collect();
     let Ok(dlg) = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
         w!("AsidePinDialog"),
@@ -592,8 +658,8 @@ unsafe fn ask_pin_dialog(device: &str, addr: &str) -> Option<String> {
     child(w!("STATIC"), &s::pin_prompt(device, addr), WINDOW_STYLE(0), 16, 12, 348, 44, 0, font);
     let edit = child(w!("EDIT"), "", WS_BORDER | WS_TABSTOP | WINDOW_STYLE((ES_NUMBER | ES_CENTER) as u32), 130, 62, 120, 40, 100, big);
     SendMessageW(edit, 0x00C5 /* EM_LIMITTEXT */, Some(WPARAM(4)), Some(LPARAM(0)));
-    child(w!("BUTTON"), s::PIN_OK, WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), 176, 116, 90, 30, IDOK_, font);
-    child(w!("BUTTON"), s::PIN_CANCEL, WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), 274, 116, 90, 30, IDCANCEL_, font);
+    child(w!("BUTTON"), &s::s("dialog-pin-ok"), WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), 176, 116, 90, 30, IDOK_, font);
+    child(w!("BUTTON"), &s::s("dialog-cancel"), WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), 274, 116, 90, 30, IDCANCEL_, font);
     PIN_EDIT.with(|e| e.set(edit.0 as isize));
     PIN_DONE.with(|d| d.set(false));
     PIN_RESULT.with(|r| *r.borrow_mut() = None);
@@ -680,7 +746,7 @@ unsafe fn ask_connect_dialog(device: &str, addr: &str) -> Approval {
     let sc = |v: i32| v * dpi / 96;
     let (w, h) = (sc(440), sc(180));
     let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-    let title = wz(s::CONNECT_TITLE);
+    let title = wz(&s::s("dialog-connect-title"));
     let Ok(dlg) = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
         w!("AsideConnectDialog"),
@@ -706,9 +772,9 @@ unsafe fn ask_connect_dialog(device: &str, addr: &str) -> Approval {
         hw
     };
     child(w!("STATIC"), &s::connect_prompt(device, addr, CONNECT_TIMEOUT_MS / 1000), WINDOW_STYLE(0), 16, 14, 408, 64, 0);
-    let once = child(w!("BUTTON"), s::ALLOW_ONCE, WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), 16, 96, 128, 32, ID_ALLOW_ONCE);
-    child(w!("BUTTON"), s::ALLOW_TRUST, WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), 152, 96, 160, 32, ID_ALLOW_TRUST);
-    child(w!("BUTTON"), s::DENY, WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), 320, 96, 104, 32, ID_DENY);
+    let once = child(w!("BUTTON"), &s::s("dialog-allow-once"), WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), 16, 96, 128, 32, ID_ALLOW_ONCE);
+    child(w!("BUTTON"), &s::s("dialog-allow-trust"), WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), 152, 96, 160, 32, ID_ALLOW_TRUST);
+    child(w!("BUTTON"), &s::s("dialog-deny"), WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), 320, 96, 104, 32, ID_DENY);
     CONNECT_DONE.with(|d| d.set(false));
     CONNECT_RESULT.with(|c| c.set(0));
     let _ = SetTimer(Some(dlg), TIMER_CONNECT, CONNECT_TIMEOUT_MS, None);

@@ -47,6 +47,7 @@ fn setup(trusted: bool) -> (Arc<NvHttp>, Vec<u8>) {
             cert_der_hex: hex::encode(&cert),
             paired_at: String::new(),
             trusted,
+            view_only: false,
         })
         .unwrap();
     let cfg = HostConfig { hostname: "T".into(), http_port: 47989, https_port: 47984, codec_support: SCM_H264 };

@@ -4,8 +4,10 @@ members = [
     "crates/aside-proto",
     "crates/aside-media",
     "crates/aside-input",
+    "crates/aside-i18n",
     "apps/aside-daemon",
     "apps/aside-session",
+    "apps/aside-settings",
     "tools/m0-bench",
     "tools/vdisplay-setup",
 ]

@@ -8,6 +8,7 @@ description = "Always-running Aside host: discovery, pairing, RTSP, tray; starts
 
 [dependencies]
 aside-proto = { path = "../../crates/aside-proto" }
+aside-i18n = { path = "../../crates/aside-i18n" }
 anyhow.workspace = true
 tokio.workspace = true
 tracing.workspace = true

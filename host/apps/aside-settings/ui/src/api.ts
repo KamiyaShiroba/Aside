@@ -1,0 +1,47 @@
+// Mirrors aside_proto::daemon_api / settings (camelCase JSON).
+import { invoke } from '@tauri-apps/api/core'
+
+export interface Hotkey { ctrl: boolean; alt: boolean; shift: boolean; win: boolean; key: string }
+export type PenCursor = 'system' | 'windowsPen' | 'hidden'
+
+export interface Settings {
+  language: string | null
+  mouseGuard: boolean
+  recallHotkey: Hotkey | null
+  trackpadSpeed: number
+  penCursor: PenCursor
+}
+
+export interface Device {
+  id: string
+  name: string
+  trusted: boolean
+  viewOnly: boolean
+  pairedAt: number | null
+  connected: boolean
+}
+
+export interface State {
+  settings: Settings
+  devices: Device[]
+  language: string
+  languages: { tag: string; name: string }[]
+  recallHotkeyOk: boolean
+  version: string
+}
+
+export type Request =
+  | { op: 'getState' }
+  | { op: 'setSettings'; settings: Settings }
+  | { op: 'setTrusted'; id: string; trusted: boolean }
+  | { op: 'setViewOnly'; id: string; viewOnly: boolean }
+  | { op: 'unpair'; id: string }
+
+interface Response { ok: boolean; error?: string; state?: State }
+
+/** Throws when the daemon is unreachable or rejects the request. */
+export async function call(request: Request): Promise<State> {
+  const r = await invoke<Response>('daemon', { request })
+  if (!r.ok || !r.state) throw new Error(r.error ?? 'request failed')
+  return r.state
+}

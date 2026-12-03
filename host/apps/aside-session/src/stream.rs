@@ -26,6 +26,7 @@ pub async fn run(
     video_sock: Arc<UdpSocket>,
     control_bind: SocketAddr,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
+    input_opts: aside_proto::ipc::InputOptions,
     emit: impl Fn(SessionEvent),
 ) -> anyhow::Result<String> {
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<ControlEvent>();
@@ -33,7 +34,7 @@ pub async fn run(
         let _ = ev_tx.send(e);
     })?;
 
-    let input = crate::input::InputThread::start();
+    let input = crate::input::InputThread::start(input_opts);
     let mut control_up = false;
     let mut active: Option<(VideoPipeline, std::thread::JoinHandle<()>)> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(100));

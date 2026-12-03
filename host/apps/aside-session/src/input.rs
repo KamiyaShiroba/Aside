@@ -7,6 +7,8 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use aside_proto::ipc::InputOptions;
+use aside_proto::settings::PenCursorSetting;
 use aside_input::{self as inj, Button, Pen, PenCursor, PenState, Phase, Touch};
 use aside_media::Geometry;
 use aside_proto::input::{parse, InputEvent, TouchEventType, MOD_ALT, MOD_CTRL, MOD_EXTENDED, MOD_SHIFT, ROT_UNKNOWN, TILT_UNKNOWN};
@@ -32,9 +34,9 @@ pub struct InputThread {
 }
 
 impl InputThread {
-    pub fn start() -> Self {
+    pub fn start(opts: InputOptions) -> Self {
         let (tx, rx) = mpsc::channel();
-        let thread = std::thread::Builder::new().name("aside-input".into()).spawn(move || run(rx)).unwrap();
+        let thread = std::thread::Builder::new().name("aside-input".into()).spawn(move || run(rx, opts)).unwrap();
         Self { tx, _thread: thread }
     }
 }
@@ -54,7 +56,7 @@ struct State {
     pen_cursor: PenCursor,
 }
 
-fn run(rx: mpsc::Receiver<Msg>) {
+fn run(rx: mpsc::Receiver<Msg>, opts: InputOptions) {
     let mut s = State {
         geo: None,
         touch: None,
@@ -65,17 +67,28 @@ fn run(rx: mpsc::Receiver<Msg>) {
         last_pointer: Instant::now(),
         last_touch: Instant::now(),
         last_pen: Instant::now(),
-        rel_scale: std::env::var("ASIDE_MOUSE_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
+        // Dev overrides: ASIDE_MOUSE_SCALE, ASIDE_PEN_CURSOR = system | pen | none.
+        rel_scale: std::env::var("ASIDE_MOUSE_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(opts.trackpad_speed),
         rel_acc: (0.0, 0.0),
-        // ASIDE_PEN_CURSOR = system (default, normal mouse cursor) | pen (Windows star) | none
-        pen_cursor: PenCursor::parse(&std::env::var("ASIDE_PEN_CURSOR").unwrap_or_default()),
+        pen_cursor: match std::env::var("ASIDE_PEN_CURSOR") {
+            Ok(v) => PenCursor::parse(&v),
+            Err(_) => match opts.pen_cursor {
+                PenCursorSetting::System => PenCursor::System,
+                PenCursorSetting::WindowsPen => PenCursor::WindowsPen,
+                PenCursorSetting::Hidden => PenCursor::Hidden,
+            },
+        },
     };
+    if opts.view_only {
+        tracing::info!("view-only device: input is ignored");
+    }
     tracing::info!("pen cursor: {:?}", s.pen_cursor);
     if s.rel_scale != 1.0 {
         tracing::info!("relative mouse speed x{}", s.rel_scale);
     }
     loop {
         match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(Msg::Packet(_)) if opts.view_only => {}
             Ok(Msg::Packet(p)) => match parse(&p) {
                 Some(ev) => s.handle(ev),
                 None => tracing::debug!("dropped malformed input packet ({} bytes)", p.len()),
