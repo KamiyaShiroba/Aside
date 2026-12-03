@@ -7,6 +7,7 @@ pub mod video;
 pub mod http;
 pub mod identity;
 pub mod input;
+pub mod ipc;
 pub mod mdns;
 pub mod nvhttp;
 pub mod pairing;

@@ -1,0 +1,185 @@
+//! aside-daemon: the always-running part of the host.
+//! Discovery (mDNS), pairing and launch (HTTP/HTTPS), RTSP handshake, tray icon. No GPU, no
+//! encoder: after the handshake it starts an `aside-session` process that does the streaming.
+//!
+//! No console window: logs go to %LOCALAPPDATA%\Aside\logs\daemon.log, or to the terminal when
+//! started from one.
+#![windows_subsystem = "windows"]
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+
+use anyhow::Result;
+use aside_proto::clients::ClientStore;
+use aside_proto::http::{serve_http, serve_https, Handler};
+use aside_proto::identity::{data_dir, Identity};
+use aside_proto::nvhttp::{HostConfig, NvHttp, RTSP_PORT, SCM_H264, SCM_HEVC};
+use aside_proto::rtsp::{serve_pings, serve_rtsp, RtspServer, StreamState, AUDIO_PORT};
+use rsa::pkcs8::EncodePrivateKey;
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::mpsc;
+
+mod desktop;
+mod sessions;
+mod strings;
+mod tray;
+mod vdd;
+
+use sessions::ManagerCmd;
+use tray::{Tray, TrayCmd, TrayEvent};
+
+fn init_logging() -> std::path::PathBuf {
+    use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    let log_dir = data_dir("logs");
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    // Started from a terminal: log there. Otherwise: log file.
+    if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) }.is_ok() {
+        tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+    } else {
+        let _ = std::fs::create_dir_all(&log_dir);
+        match std::fs::OpenOptions::new().create(true).append(true).open(log_dir.join("daemon.log")) {
+            Ok(f) => tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false).with_writer(std::sync::Mutex::new(f)).init(),
+            Err(_) => tracing_subscriber::fmt().with_env_filter(filter).init(),
+        }
+    }
+    log_dir
+}
+
+/// One daemon per user session.
+fn single_instance() -> bool {
+    use windows::core::w;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    unsafe {
+        let h = CreateMutexW(None, true, w!("Local\\AsideDaemon"));
+        let already = GetLastError() == ERROR_ALREADY_EXISTS;
+        // Leak the handle: the mutex lives as long as the process.
+        std::mem::forget(h);
+        !already
+    }
+}
+
+fn message_box(text: &str) {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
+    let t: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    unsafe {
+        MessageBoxW(None, PCWSTR(t.as_ptr()), w!("Aside"), MB_OK | MB_ICONINFORMATION);
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    // Physical pixels everywhere (virtual display rectangle, mouse guard, window recall, dialogs).
+    unsafe {
+        use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let log_dir = init_logging();
+    if !single_instance() {
+        message_box(strings::ALREADY_RUNNING);
+        return Ok(());
+    }
+    if let Err(e) = run(log_dir).await {
+        tracing::error!("daemon failed: {e:#}");
+        message_box(&format!("Aside: {e:#}"));
+        return Err(e);
+    }
+    Ok(())
+}
+
+async fn run(log_dir: std::path::PathBuf) -> Result<()> {
+    // Same data folder as the M1 dev host, so already-paired tablets stay paired.
+    let dir = data_dir("devhost");
+    let identity = Arc::new(Identity::load_or_create(&dir)?);
+    let clients = Arc::new(ClientStore::load(dir.join("paired.json"))?);
+    let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Aside".into());
+    tracing::info!("host {hostname}, uniqueid {}, data in {}", identity.unique_id, dir.display());
+    for c in clients.list() {
+        tracing::info!("paired client: {}", c.name);
+    }
+
+    // The virtual display must render on the GPU that encodes (design §4.6).
+    match vdd::best_gpu() {
+        Some(gpu) => match vdd::ensure_gpu(&gpu) {
+            Ok(true) => tracing::info!("virtual display moved to {gpu}"),
+            Ok(false) => tracing::info!("virtual display renders on {gpu}"),
+            Err(e) => tracing::warn!("could not check the virtual display GPU: {e:#}"),
+        },
+        None => tracing::warn!("no hardware GPU found"),
+    }
+
+    let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<TrayEvent>();
+    let tray = Tray::start(tray_tx);
+
+    let codecs = SCM_H264 | SCM_HEVC;
+    let cfg = HostConfig { hostname: hostname.clone(), http_port: 47989, https_port: 47984, codec_support: codecs };
+    let (nv, mut pin_rx) = NvHttp::new(cfg, identity.clone(), clients.clone());
+    let handler: Handler = {
+        let nv = nv.clone();
+        Arc::new(move |req| Box::pin(nv.clone().handle(req)))
+    };
+
+    // ASIDE_BIND=127.0.0.1 + ASIDE_NO_MDNS=1 for local smoke tests (no firewall prompt).
+    let bind: IpAddr = std::env::var("ASIDE_BIND").ok().and_then(|s| s.parse().ok()).unwrap_or([0, 0, 0, 0].into());
+    let _mdns = if std::env::var_os("ASIDE_NO_MDNS").is_none() { Some(aside_proto::mdns::advertise(&hostname, 47989)?) } else { None };
+    let key_der = identity.key.to_pkcs8_der()?.as_bytes().to_vec();
+    let http = tokio::spawn(serve_http(SocketAddr::new(bind, 47989), handler.clone()));
+    let https = tokio::spawn(serve_https(SocketAddr::new(bind, 47984), identity.cert_der.clone(), key_der, handler));
+
+    // RTSP handshake. Audio pings are just absorbed (audio is off by default).
+    let state = Arc::new(StreamState::default());
+    let rtsp_srv = Arc::new(RtspServer { launch: nv.stream.clone(), state: state.clone(), codec_support: codecs });
+    let rtsp = tokio::spawn(serve_rtsp(TcpListener::bind(SocketAddr::new(bind, RTSP_PORT)).await?, rtsp_srv));
+    let audio_sock = Arc::new(UdpSocket::bind(SocketAddr::new(bind, AUDIO_PORT)).await?);
+    tokio::spawn(serve_pings(audio_sock, nv.stream.clone(), state.clone(), false));
+
+    // Starts / stops aside-session processes.
+    let (mgr_tx, mgr_rx) = mpsc::unbounded_channel::<ManagerCmd>();
+    let mut manager = tokio::spawn(sessions::run(nv.stream.clone(), state.clone(), bind, clients.clone(), tray.clone(), mgr_rx));
+
+    // PIN prompts as a dialog.
+    let pin_tray = tray.clone();
+    tokio::spawn(async move {
+        while let Some(req) = pin_rx.recv().await {
+            tracing::info!("pairing request from {} ({})", req.device_name, req.peer.ip());
+            let tray = pin_tray.clone();
+            tokio::spawn(async move {
+                match tray.ask_pin(req.device_name.clone(), req.peer.ip().to_string()).await {
+                    Some(pin) => {
+                        let _ = req.reply.send(pin);
+                    }
+                    None => tracing::info!("pairing cancelled by the user"),
+                }
+            });
+        }
+    });
+
+    tracing::info!("ready - open Moonlight on the tablet (same network) and pick this PC");
+    loop {
+        tokio::select! {
+            r = &mut manager => { r??; break; }
+            ev = tray_rx.recv() => match ev {
+                Some(TrayEvent::DisconnectAll) => { let _ = mgr_tx.send(ManagerCmd::DisconnectAll); }
+                Some(TrayEvent::OpenLogs) => { let _ = std::process::Command::new("explorer").arg(&log_dir).spawn(); }
+                Some(TrayEvent::Quit) | None => {
+                    tracing::info!("quit from tray");
+                    let _ = mgr_tx.send(ManagerCmd::Shutdown);
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), &mut manager).await;
+                    break;
+                }
+            },
+            _ = tokio::signal::ctrl_c() => {
+                tracing::info!("shutting down");
+                let _ = mgr_tx.send(ManagerCmd::Shutdown);
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), &mut manager).await;
+                break;
+            }
+        }
+        if http.is_finished() || https.is_finished() || rtsp.is_finished() {
+            anyhow::bail!("a network listener stopped unexpectedly");
+        }
+    }
+    tray.send(TrayCmd::Quit);
+    Ok(())
+}

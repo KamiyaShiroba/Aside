@@ -1,0 +1,71 @@
+//! aside-session: one streaming session, started by aside-daemon after the RTSP handshake.
+//!
+//! stdin:  first line = JSON `SessionStart`; closing stdin = "please end" (graceful).
+//! stdout: JSON `SessionEvent` lines for the daemon.  Logs: stderr.
+//! All GPU / encoder / input-device resources live and die with this process.
+
+use std::io::{BufRead, Write};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result};
+use aside_proto::ipc::{SessionEvent, SessionStart};
+use aside_proto::rtsp::{serve_pings, StreamState, CONTROL_PORT, VIDEO_PORT};
+use tokio::net::UdpSocket;
+
+mod input;
+mod stream;
+
+fn emit(ev: SessionEvent) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{}", serde_json::to_string(&ev).unwrap());
+    let _ = out.flush();
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+    aside_input::set_dpi_aware();
+
+    // First stdin line: the session description.
+    let stdin = std::io::stdin();
+    let mut first = String::new();
+    stdin.lock().read_line(&mut first).context("reading session start")?;
+    // Tolerate a UTF-8 byte-order mark (some Windows writers add one).
+    let start: SessionStart = serde_json::from_str(first.trim().trim_start_matches('\u{feff}')).context("parsing session start")?;
+    tracing::info!(
+        "session for {}: {}x{}@{} codec={} {} kbps",
+        start.launch.client_ip, start.stream.width, start.stream.height, start.stream.fps, start.stream.video_format, start.stream.bitrate_kbps
+    );
+
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let reason = rt.block_on(async move {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        // Anything after the first line is ignored; EOF (daemon closed our stdin) = shut down.
+        std::thread::spawn(move || {
+            let mut sink = String::new();
+            while std::io::stdin().lock().read_line(&mut sink).map(|n| n > 0).unwrap_or(false) {
+                sink.clear();
+            }
+            let _ = shutdown_tx.send(true);
+        });
+
+        let launch = Arc::new(Mutex::new(Some(start.launch.clone())));
+        let state = Arc::new(StreamState::default());
+        *state.announced.lock().unwrap() = Some(start.stream.clone());
+        *state.played.lock().unwrap() = true;
+
+        let video_sock = Arc::new(UdpSocket::bind(SocketAddr::new(start.bind, VIDEO_PORT)).await?);
+        tokio::spawn(serve_pings(video_sock.clone(), launch.clone(), state.clone(), true));
+        stream::run(launch, state, video_sock, SocketAddr::new(start.bind, CONTROL_PORT), shutdown_rx, emit).await
+    });
+    let reason = match reason {
+        Ok(r) => r,
+        Err(e) => format!("error: {e:#}"),
+    };
+    tracing::info!("session ended: {reason}");
+    emit(SessionEvent::Ended { reason });
+    Ok(())
+}

@@ -1,0 +1,563 @@
+//! Notification-area icon, menu, balloon notifications and the PIN dialog, on one Win32 thread.
+//! Written against Shell_NotifyIcon directly (no tray crate): small, and balloons are shown by
+//! Windows 10/11 as regular notifications.
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::{mpsc, oneshot};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::desktop;
+use crate::strings as s;
+
+const WM_TRAY: u32 = WM_APP + 1;
+const WM_CMD: u32 = WM_APP + 2;
+const ID_DISCONNECT: usize = 10;
+const ID_LOGS: usize = 20;
+const ID_RECALL: usize = 30;
+const ID_QUIT: usize = 99;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TrayState {
+    /// Names of connected devices.
+    pub connected: Vec<String>,
+    /// Stream quality reduced (adaptive downgrade, slow link) - yellow.
+    pub degraded: bool,
+    /// Something is broken (driver missing, session failed) - red.
+    pub error: Option<String>,
+}
+
+pub enum TrayCmd {
+    State(TrayState),
+    Notify { title: String, body: String },
+    /// Reply None = cancelled.
+    AskPin { device: String, addr: String, reply: oneshot::Sender<Option<String>> },
+    Quit,
+}
+
+#[derive(Debug)]
+pub enum TrayEvent {
+    DisconnectAll,
+    OpenLogs,
+    Quit,
+}
+
+#[derive(Clone)]
+pub struct Tray {
+    hwnd: isize,
+    queue: Arc<Mutex<VecDeque<TrayCmd>>>,
+}
+
+impl Tray {
+    pub fn start(events: mpsc::UnboundedSender<TrayEvent>) -> Tray {
+        let queue: Arc<Mutex<VecDeque<TrayCmd>>> = Default::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let q = queue.clone();
+        std::thread::Builder::new()
+            .name("aside-tray".into())
+            .spawn(move || run(q, events, tx))
+            .expect("tray thread");
+        let hwnd = rx.recv().expect("tray window");
+        Tray { hwnd, queue }
+    }
+
+    pub fn send(&self, cmd: TrayCmd) {
+        self.queue.lock().unwrap().push_back(cmd);
+        unsafe {
+            let _ = PostMessageW(Some(HWND(self.hwnd as _)), WM_CMD, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    pub async fn ask_pin(&self, device: String, addr: String) -> Option<String> {
+        let (reply, rx) = oneshot::channel();
+        self.send(TrayCmd::AskPin { device, addr, reply });
+        rx.await.ok().flatten()
+    }
+}
+
+struct Inner {
+    hwnd: HWND,
+    queue: Arc<Mutex<VecDeque<TrayCmd>>>,
+    events: mpsc::UnboundedSender<TrayEvent>,
+    state: TrayState,
+    icon: HICON,
+    taskbar_created: u32,
+    /// "Keep the mouse out of the virtual display while disconnected" (default on).
+    guard_enabled: bool,
+    vd: Option<desktop::VirtualDisplay>,
+}
+
+const HOTKEY_RECALL: i32 = 1;
+const TIMER_FULLSCREEN: usize = 1;
+
+/// Mouse guard on iff enabled, nothing connected, and the virtual display exists.
+fn apply_guard() {
+    INNER.with(|i| {
+        let b = i.borrow();
+        let Some(inner) = b.as_ref() else { return };
+        let on = inner.guard_enabled && inner.state.connected.is_empty();
+        desktop::set_mouse_guard(if on { inner.vd.map(|v| v.rect) } else { None });
+    });
+}
+
+fn refresh_virtual_display() {
+    let vd = desktop::find_virtual_display();
+    INNER.with(|i| {
+        if let Some(inner) = i.borrow_mut().as_mut() {
+            if inner.vd != vd {
+                match &vd {
+                    Some(v) => tracing::info!("virtual display at ({},{}) {}x{}", v.rect.left, v.rect.top, v.rect.right - v.rect.left, v.rect.bottom - v.rect.top),
+                    None => tracing::warn!("virtual display not found"),
+                }
+            }
+            inner.vd = vd;
+        }
+    });
+    apply_guard();
+}
+
+unsafe fn recall() {
+    let vd = INNER.with(|i| i.borrow().as_ref().and_then(|x| x.vd));
+    let Some(vd) = vd else {
+        notify(s::RECALL_TITLE, s::NO_VIRTUAL_DISPLAY);
+        return;
+    };
+    let n = desktop::recall_windows(&vd);
+    notify(s::RECALL_TITLE, &s::recalled(n));
+}
+
+thread_local! {
+    static INNER: RefCell<Option<Inner>> = const { RefCell::new(None) };
+}
+
+fn wide<const N: usize>(s: &str) -> [u16; N] {
+    let mut out = [0u16; N];
+    for (i, c) in s.encode_utf16().take(N - 1).enumerate() {
+        out[i] = c;
+    }
+    out
+}
+
+fn nid(hwnd: HWND) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() }
+}
+
+fn run(queue: Arc<Mutex<VecDeque<TrayCmd>>>, events: mpsc::UnboundedSender<TrayEvent>, ready: std::sync::mpsc::Sender<isize>) {
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap();
+        let class = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst.into(), lpszClassName: w!("AsideTrayWindow"), ..Default::default() };
+        RegisterClassW(&class);
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("AsideTrayWindow"), w!("Aside"), WS_OVERLAPPED, 0, 0, 0, 0, None, None, Some(hinst.into()), None)
+            .expect("tray window");
+        let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
+        let icon = make_icon(&TrayState::default());
+        let guard_enabled = std::env::var("ASIDE_MOUSE_GUARD").map(|v| v != "0").unwrap_or(true);
+        INNER.with(|i| {
+            *i.borrow_mut() = Some(Inner { hwnd, queue, events, state: TrayState::default(), icon, taskbar_created, guard_enabled, vd: None });
+        });
+        add_icon();
+        refresh_virtual_display();
+        desktop::refresh_fullscreen_state();
+        let _ = SetTimer(Some(hwnd), TIMER_FULLSCREEN, 500, None);
+        use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT};
+        if RegisterHotKey(Some(hwnd), HOTKEY_RECALL, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, b'A' as u32).is_err() {
+            tracing::warn!("could not register the recall hotkey (Ctrl+Alt+Shift+A) - already in use?");
+        }
+        let _ = ready.send(hwnd.0 as isize);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        desktop::set_mouse_guard(None);
+        INNER.with(|i| {
+            if let Some(inner) = i.borrow_mut().take() {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid(inner.hwnd));
+                let _ = DestroyIcon(inner.icon);
+            }
+        });
+    }
+}
+
+fn tooltip(st: &TrayState) -> String {
+    if let Some(e) = &st.error {
+        return format!("Aside - {}: {e}", s::ERROR);
+    }
+    match st.connected.len() {
+        0 => format!("Aside - {}", s::IDLE),
+        _ => format!("Aside - {}: {}", s::CONNECTED, st.connected.join(", ")),
+    }
+}
+
+unsafe fn add_icon() {
+    INNER.with(|i| {
+        let b = i.borrow();
+        let Some(inner) = b.as_ref() else { return };
+        let mut d = nid(inner.hwnd);
+        d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
+        d.uCallbackMessage = WM_TRAY;
+        d.hIcon = inner.icon;
+        d.szTip = wide(&tooltip(&inner.state));
+        let _ = Shell_NotifyIconW(NIM_ADD, &d);
+        d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        let _ = Shell_NotifyIconW(NIM_SETVERSION, &d);
+    });
+}
+
+unsafe fn set_state(st: TrayState) {
+    let became_connected = INNER.with(|i| i.borrow().as_ref().map(|x| x.state.connected.is_empty() && !st.connected.is_empty()).unwrap_or(false));
+    if became_connected {
+        // A tablet is back: put recalled windows back on the virtual display.
+        desktop::restore_recalled();
+    }
+    set_state_inner(st);
+    apply_guard();
+}
+
+unsafe fn set_state_inner(st: TrayState) {
+    INNER.with(|i| {
+        let mut b = i.borrow_mut();
+        let Some(inner) = b.as_mut() else { return };
+        if inner.state == st {
+            return;
+        }
+        let old = inner.icon;
+        inner.icon = make_icon(&st);
+        inner.state = st;
+        let mut d = nid(inner.hwnd);
+        d.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        d.hIcon = inner.icon;
+        d.szTip = wide(&tooltip(&inner.state));
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+        let _ = DestroyIcon(old);
+    });
+}
+
+unsafe fn notify(title: &str, body: &str) {
+    INNER.with(|i| {
+        let b = i.borrow();
+        let Some(inner) = b.as_ref() else { return };
+        let mut d = nid(inner.hwnd);
+        d.uFlags = NIF_INFO;
+        d.szInfoTitle = wide(title);
+        d.szInfo = wide(body);
+        d.dwInfoFlags = NIIF_INFO;
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+    });
+}
+
+unsafe fn show_menu(hwnd: HWND) {
+    let (st, events) = INNER.with(|i| {
+        let b = i.borrow();
+        let inner = b.as_ref().unwrap();
+        (inner.state.clone(), inner.events.clone())
+    });
+    let Ok(menu) = CreatePopupMenu() else { return };
+    let header: Vec<u16> = tooltip(&st).encode_utf16().chain([0]).collect();
+    let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 1, PCWSTR(header.as_ptr()));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let dis: Vec<u16> = s::MENU_DISCONNECT.encode_utf16().chain([0]).collect();
+    let dis_flags = if st.connected.is_empty() { MF_STRING | MF_GRAYED } else { MF_STRING };
+    let _ = AppendMenuW(menu, dis_flags, ID_DISCONNECT, PCWSTR(dis.as_ptr()));
+    let recall_text: Vec<u16> = s::MENU_RECALL.encode_utf16().chain([0]).collect();
+    let _ = AppendMenuW(menu, MF_STRING, ID_RECALL, PCWSTR(recall_text.as_ptr()));
+    let logs: Vec<u16> = s::MENU_LOGS.encode_utf16().chain([0]).collect();
+    let _ = AppendMenuW(menu, MF_STRING, ID_LOGS, PCWSTR(logs.as_ptr()));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let quit: Vec<u16> = s::MENU_QUIT.encode_utf16().chain([0]).collect();
+    let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, PCWSTR(quit.as_ptr()));
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    // Required so the menu closes when clicking elsewhere.
+    let _ = SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, None, hwnd, None);
+    let _ = DestroyMenu(menu);
+    if cmd.0 as usize == ID_RECALL {
+        recall();
+        return;
+    }
+    let ev = match cmd.0 as usize {
+        ID_DISCONNECT => Some(TrayEvent::DisconnectAll),
+        ID_LOGS => Some(TrayEvent::OpenLogs),
+        ID_QUIT => Some(TrayEvent::Quit),
+        _ => None,
+    };
+    if let Some(ev) = ev {
+        let _ = events.send(ev);
+    }
+}
+
+unsafe fn drain_commands() {
+    loop {
+        let cmd = INNER.with(|i| i.borrow().as_ref().and_then(|inner| inner.queue.lock().unwrap().pop_front()));
+        let Some(cmd) = cmd else { break };
+        match cmd {
+            TrayCmd::State(st) => set_state(st),
+            TrayCmd::Notify { title, body } => notify(&title, &body),
+            TrayCmd::AskPin { device, addr, reply } => {
+                let pin = ask_pin_dialog(&device, &addr);
+                let _ = reply.send(pin);
+            }
+            TrayCmd::Quit => PostQuitMessage(0),
+        }
+    }
+}
+
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let taskbar_created = INNER.with(|i| i.borrow().as_ref().map(|x| x.taskbar_created).unwrap_or(0));
+        if msg == taskbar_created && msg != 0 {
+            // Explorer restarted: put the icon back.
+            add_icon();
+            return LRESULT(0);
+        }
+        match msg {
+            WM_TRAY => {
+                // NOTIFYICON_VERSION_4: LOWORD(lParam) is the event.
+                let ev = (lp.0 & 0xFFFF) as u32;
+                if ev == WM_CONTEXTMENU || ev == NIN_SELECT || ev == (WM_USER + 1) || ev == WM_RBUTTONUP {
+                    show_menu(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_CMD => {
+                drain_commands();
+                LRESULT(0)
+            }
+            WM_HOTKEY if wp.0 as i32 == HOTKEY_RECALL => {
+                recall();
+                LRESULT(0)
+            }
+            WM_DISPLAYCHANGE => {
+                refresh_virtual_display();
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_TIMER if wp.0 == TIMER_FULLSCREEN => {
+                desktop::refresh_fullscreen_state();
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+// Icon drawing
+
+const DIGITS: [[u8; 5]; 10] = [
+    [0b111, 0b101, 0b101, 0b101, 0b111],
+    [0b010, 0b110, 0b010, 0b010, 0b111],
+    [0b111, 0b001, 0b111, 0b100, 0b111],
+    [0b111, 0b001, 0b111, 0b001, 0b111],
+    [0b101, 0b101, 0b111, 0b001, 0b001],
+    [0b111, 0b100, 0b111, 0b001, 0b111],
+    [0b111, 0b100, 0b111, 0b101, 0b111],
+    [0b111, 0b001, 0b010, 0b010, 0b010],
+    [0b111, 0b101, 0b111, 0b101, 0b111],
+    [0b111, 0b101, 0b111, 0b001, 0b111],
+];
+
+/// 32x32 premultiplied BGRA: a coloured disc (status) with the connection count in white.
+pub fn icon_pixels(st: &TrayState) -> Vec<u8> {
+    const N: usize = 32;
+    let (r, g, b) = if st.error.is_some() {
+        (207u8, 34u8, 46u8)
+    } else if st.connected.is_empty() {
+        (128, 128, 128)
+    } else if st.degraded {
+        (210, 153, 34)
+    } else {
+        (46, 160, 67)
+    };
+    let mut px = vec![0u8; N * N * 4];
+    let (cx, cy, rad) = (15.5f32, 15.5f32, 14.5f32);
+    for y in 0..N {
+        for x in 0..N {
+            let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+            let a = (rad + 0.5 - d).clamp(0.0, 1.0);
+            let i = (y * N + x) * 4;
+            px[i] = (b as f32 * a) as u8;
+            px[i + 1] = (g as f32 * a) as u8;
+            px[i + 2] = (r as f32 * a) as u8;
+            px[i + 3] = (255.0 * a) as u8;
+        }
+    }
+    let n = st.connected.len();
+    if n > 0 {
+        let glyph = DIGITS[n.min(9)];
+        let scale = 4;
+        let (gx, gy) = (16 - 3 * scale / 2, 16 - 5 * scale / 2);
+        for (row, bits) in glyph.iter().enumerate() {
+            for col in 0..3 {
+                if bits & (0b100 >> col) != 0 {
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            let (x, y) = (gx + col * scale + dx, gy + row * scale + dy);
+                            let i = (y * N + x) * 4;
+                            px[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    px
+}
+
+unsafe fn make_icon(st: &TrayState) -> HICON {
+    let px = icon_pixels(st);
+    let color = CreateBitmap(32, 32, 1, 32, Some(px.as_ptr() as *const _));
+    let mask_bits = vec![0u8; 32 * 32 / 8];
+    let mask = CreateBitmap(32, 32, 1, 1, Some(mask_bits.as_ptr() as *const _));
+    let info = ICONINFO { fIcon: true.into(), xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+    let icon = CreateIconIndirect(&info).unwrap_or_default();
+    let _ = DeleteObject(color.into());
+    let _ = DeleteObject(mask.into());
+    icon
+}
+
+// PIN dialog (modal, on the tray thread)
+
+thread_local! {
+    static PIN_DONE: Cell<bool> = const { Cell::new(false) };
+    static PIN_RESULT: RefCell<Option<String>> = const { RefCell::new(None) };
+    static PIN_EDIT: Cell<isize> = const { Cell::new(0) };
+}
+
+const IDOK_: usize = 1;
+const IDCANCEL_: usize = 2;
+
+extern "system" fn pin_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_COMMAND => {
+                match wp.0 & 0xFFFF {
+                    IDOK_ => {
+                        let edit = HWND(PIN_EDIT.with(|e| e.get()) as _);
+                        let mut buf = [0u16; 16];
+                        let n = GetWindowTextW(edit, &mut buf);
+                        let pin = String::from_utf16_lossy(&buf[..n as usize]);
+                        if pin.len() == 4 {
+                            PIN_RESULT.with(|r| *r.borrow_mut() = Some(pin));
+                            let _ = DestroyWindow(hwnd);
+                        } else {
+                            let _ = SetFocus(Some(edit));
+                        }
+                    }
+                    IDCANCEL_ => {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PIN_DONE.with(|d| d.set(true));
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+unsafe fn ask_pin_dialog(device: &str, addr: &str) -> Option<String> {
+    let hinst = GetModuleHandleW(None).unwrap();
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(pin_wndproc),
+        hInstance: hinst.into(),
+        lpszClassName: w!("AsidePinDialog"),
+        hbrBackground: GetSysColorBrush(COLOR_WINDOW),
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+        ..Default::default()
+    };
+    RegisterClassW(&class); // fails harmlessly if already registered
+
+    let dpi = GetDpiForSystem() as i32;
+    let sc = |v: i32| v * dpi / 96;
+    let (w, h) = (sc(380), sc(190));
+    let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    let title: Vec<u16> = s::PIN_TITLE.encode_utf16().chain([0]).collect();
+    let Ok(dlg) = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
+        w!("AsidePinDialog"),
+        PCWSTR(title.as_ptr()),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        (sw - w) / 2,
+        (sh - h) / 2,
+        w,
+        h,
+        None,
+        None,
+        Some(hinst.into()),
+        None,
+    ) else {
+        return None;
+    };
+    let font = CreateFontW(-(10 * dpi / 72), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH.0 as u32, w!("Microsoft YaHei UI"));
+    let big = CreateFontW(-(16 * dpi / 72), 0, 0, 0, FW_SEMIBOLD.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH.0 as u32, w!("Segoe UI"));
+    let child = |class: PCWSTR, text: &str, style: WINDOW_STYLE, x: i32, y: i32, cw: i32, ch: i32, id: usize, f: HFONT| -> HWND {
+        let t: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        let hw = CreateWindowExW(WINDOW_EX_STYLE(0), class, PCWSTR(t.as_ptr()), WS_CHILD | WS_VISIBLE | style, sc(x), sc(y), sc(cw), sc(ch), Some(dlg), Some(HMENU(id as _)), Some(hinst.into()), None)
+            .unwrap_or_default();
+        SendMessageW(hw, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(1)));
+        hw
+    };
+    child(w!("STATIC"), &s::pin_prompt(device, addr), WINDOW_STYLE(0), 16, 12, 348, 44, 0, font);
+    let edit = child(w!("EDIT"), "", WS_BORDER | WS_TABSTOP | WINDOW_STYLE((ES_NUMBER | ES_CENTER) as u32), 130, 62, 120, 40, 100, big);
+    SendMessageW(edit, 0x00C5 /* EM_LIMITTEXT */, Some(WPARAM(4)), Some(LPARAM(0)));
+    child(w!("BUTTON"), s::PIN_OK, WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), 176, 116, 90, 30, IDOK_, font);
+    child(w!("BUTTON"), s::PIN_CANCEL, WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), 274, 116, 90, 30, IDCANCEL_, font);
+    PIN_EDIT.with(|e| e.set(edit.0 as isize));
+    PIN_DONE.with(|d| d.set(false));
+    PIN_RESULT.with(|r| *r.borrow_mut() = None);
+
+    let _ = ShowWindow(dlg, SW_SHOW);
+    let _ = SetForegroundWindow(dlg);
+    let _ = SetFocus(Some(edit));
+
+
+    // Modal loop; IsDialogMessage gives Enter = default button, Esc = cancel, Tab navigation.
+    let mut msg = MSG::default();
+    while !PIN_DONE.with(|d| d.get()) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        if !IsDialogMessageW(dlg, &msg).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    let _ = DeleteObject(font.into());
+    let _ = DeleteObject(big.into());
+    PIN_RESULT.with(|r| r.borrow_mut().take())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_colours_and_digit() {
+        let idle = icon_pixels(&TrayState::default());
+        // centre pixel grey, opaque
+        let c = (16 * 32 + 16) * 4;
+        assert_eq!(&idle[c..c + 4], &[128, 128, 128, 255]);
+        let one = icon_pixels(&TrayState { connected: vec!["tab".into()], ..Default::default() });
+        // the digit "1" puts white pixels in the centre column
+        assert!(one.chunks(4).any(|p| p == [255, 255, 255, 255]));
+        // corners stay transparent
+        assert_eq!(one[3], 0);
+        let err = icon_pixels(&TrayState { error: Some("x".into()), ..Default::default() });
+        assert_eq!(&err[c..c + 3], &[46, 34, 207]);
+    }
+}

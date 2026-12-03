@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use aside_media::{gpu, Codec, EncodedFrame, VideoParams, VideoPipeline};
 use aside_proto::control::{ControlEvent, ControlServer};
+use aside_proto::ipc::SessionEvent;
 use aside_proto::rtsp::{StreamConfig, StreamState};
 use aside_proto::session::SharedSession;
 use aside_proto::video::Packetizer;
@@ -17,9 +18,18 @@ use crate::input::Msg;
 
 const FEC_PERCENTAGE: u32 = 20;
 
-pub async fn run(launch: SharedSession, state: Arc<StreamState>, video_sock: Arc<UdpSocket>, control_bind: SocketAddr) -> anyhow::Result<()> {
+/// Runs one streaming session until the client disconnects or `shutdown` fires.
+/// Returns the reason the session ended.
+pub async fn run(
+    launch: SharedSession,
+    state: Arc<StreamState>,
+    video_sock: Arc<UdpSocket>,
+    control_bind: SocketAddr,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    emit: impl Fn(SessionEvent),
+) -> anyhow::Result<String> {
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<ControlEvent>();
-    let _control = ControlServer::start(control_bind, launch.clone(), move |e| {
+    let control = ControlServer::start(control_bind, launch.clone(), move |e| {
         let _ = ev_tx.send(e);
     })?;
 
@@ -29,14 +39,27 @@ pub async fn run(launch: SharedSession, state: Arc<StreamState>, video_sock: Arc
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     loop {
         tokio::select! {
+            _ = shutdown.changed() => {
+                // Graceful end: tell the client (0x0109), give ENet a moment to deliver it.
+                control.terminate();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let _ = input.tx.send(Msg::Reset);
+                if let Some((p, t)) = active.take() { t.abort(); drop(p); }
+                return Ok("stopped by daemon".into());
+            }
             ev = ev_rx.recv() => match ev {
-                Some(ControlEvent::Connected(a)) => { tracing::info!("control up ({a})"); control_up = true; }
+                Some(ControlEvent::Connected(a)) => {
+                    tracing::info!("control up ({a})");
+                    control_up = true;
+                    emit(SessionEvent::ControlConnected { peer: a.to_string() });
+                }
                 Some(ControlEvent::IdrRequest) => if let Some((p, _)) = &active { p.request_idr(); },
                 Some(ControlEvent::Input(p)) => { let _ = input.tx.send(Msg::Packet(p)); }
                 Some(ControlEvent::Disconnected) | None => {
-                    control_up = false;
                     let _ = input.tx.send(Msg::Reset);
-                    if let Some((p, t)) = active.take() { t.abort(); drop(p); tracing::info!("stream stopped (client disconnected)"); }
+                    if let Some((p, t)) = active.take() { t.abort(); drop(p); }
+                    tracing::info!("client disconnected");
+                    return Ok("client disconnected".into());
                 }
             },
             _ = tick.tick() => {
@@ -52,6 +75,7 @@ pub async fn run(launch: SharedSession, state: Arc<StreamState>, video_sock: Arc
                         match start(&cfg, peer, video_sock.clone()) {
                             Ok(a) => {
                                 let _ = input.tx.send(Msg::Geometry(a.0.geometry));
+                                emit(SessionEvent::Streaming { description: a.0.description.clone() });
                                 active = Some(a);
                             }
                             Err(e) => tracing::error!("failed to start video: {e:#}"),

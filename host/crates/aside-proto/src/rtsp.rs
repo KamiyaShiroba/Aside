@@ -21,7 +21,7 @@ pub const AUDIO_PORT: u16 = 48000;
 pub const SESSION_ID: &str = "DEADBEEFCAFE";
 
 /// Stream parameters the client sent in ANNOUNCE.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct StreamConfig {
     pub width: u32,
     pub height: u32,
