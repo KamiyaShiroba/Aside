@@ -9,8 +9,12 @@ description = "M1 development host: Moonlight-compatible server run from the con
 [dependencies]
 aside-proto = { path = "../../crates/aside-proto" }
 aside-media = { path = "../../crates/aside-media" }
+aside-input = { path = "../../crates/aside-input" }
 anyhow.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 rsa.workspace = true
+
+[dev-dependencies]
+windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi"] }

@@ -13,6 +13,8 @@ use aside_proto::video::Packetizer;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
+use crate::input::Msg;
+
 const FEC_PERCENTAGE: u32 = 20;
 
 pub async fn run(launch: SharedSession, state: Arc<StreamState>, video_sock: Arc<UdpSocket>, control_bind: SocketAddr) -> anyhow::Result<()> {
@@ -21,6 +23,7 @@ pub async fn run(launch: SharedSession, state: Arc<StreamState>, video_sock: Arc
         let _ = ev_tx.send(e);
     })?;
 
+    let input = crate::input::InputThread::start();
     let mut control_up = false;
     let mut active: Option<(VideoPipeline, tokio::task::JoinHandle<()>)> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -29,9 +32,10 @@ pub async fn run(launch: SharedSession, state: Arc<StreamState>, video_sock: Arc
             ev = ev_rx.recv() => match ev {
                 Some(ControlEvent::Connected(a)) => { tracing::info!("control up ({a})"); control_up = true; }
                 Some(ControlEvent::IdrRequest) => if let Some((p, _)) = &active { p.request_idr(); },
-                Some(ControlEvent::Input(_)) => {}
+                Some(ControlEvent::Input(p)) => { let _ = input.tx.send(Msg::Packet(p)); }
                 Some(ControlEvent::Disconnected) | None => {
                     control_up = false;
+                    let _ = input.tx.send(Msg::Reset);
                     if let Some((p, t)) = active.take() { t.abort(); drop(p); tracing::info!("stream stopped (client disconnected)"); }
                 }
             },
@@ -46,7 +50,10 @@ pub async fn run(launch: SharedSession, state: Arc<StreamState>, video_sock: Arc
                     let cfg = state.announced.lock().unwrap().clone();
                     if let (Some(peer), Some(cfg)) = (peer, cfg) {
                         match start(&cfg, peer, video_sock.clone()) {
-                            Ok(a) => active = Some(a),
+                            Ok(a) => {
+                                let _ = input.tx.send(Msg::Geometry(a.0.geometry));
+                                active = Some(a);
+                            }
                             Err(e) => tracing::error!("failed to start video: {e:#}"),
                         }
                     }

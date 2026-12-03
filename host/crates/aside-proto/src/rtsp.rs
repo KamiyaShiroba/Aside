@@ -181,8 +181,8 @@ pub fn parse_announce(body: &str) -> Result<StreamConfig> {
 impl RtspServer {
     fn describe_sdp(&self) -> String {
         let mut s = String::new();
-        // featureFlags bit0 = pen/touch events (enabled once M1.5 input lands).
-        s.push_str("a=x-ss-general.featureFlags:0\n");
+        // featureFlags bit0 = LI_FF_PEN_TOUCH_EVENTS: client sends native touch/pen packets.
+        s.push_str("a=x-ss-general.featureFlags:1\n");
         // Only CONTROL_V2 (0x1) encryption; no video/audio encryption on LAN.
         s.push_str("a=x-ss-general.encryptionSupported:1\n");
         s.push_str("a=x-ss-general.encryptionRequested:1\n");

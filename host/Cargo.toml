@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/aside-proto",
     "crates/aside-media",
+    "crates/aside-input",
     "apps/aside-devhost",
     "tools/m0-bench",
     "tools/vdisplay-setup",

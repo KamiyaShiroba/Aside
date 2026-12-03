@@ -10,6 +10,7 @@ use aside_proto::identity::{data_dir, Identity};
 use aside_proto::nvhttp::{HostConfig, NvHttp, RTSP_PORT, SCM_H264, SCM_HEVC};
 use aside_proto::rtsp::{serve_pings, serve_rtsp, RtspServer, StreamState, AUDIO_PORT, CONTROL_PORT, VIDEO_PORT};
 
+mod input;
 mod stream;
 use tokio::net::{TcpListener, UdpSocket};
 use rsa::pkcs8::EncodePrivateKey;
@@ -17,6 +18,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Physical pixel coordinates everywhere (capture geometry and input injection).
+    aside_input::set_dpi_aware();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();

@@ -7,4 +7,24 @@ pub mod gpu;
 pub mod pipeline;
 
 pub use encode::Codec;
-pub use pipeline::{EncodedFrame, VideoParams, VideoPipeline};
+pub use pipeline::{EncodedFrame, Geometry, VideoParams, VideoPipeline};
+
+#[cfg(test)]
+mod tests {
+    use super::Geometry;
+
+    #[test]
+    fn map_with_pillarbox() {
+        // 2560x1600 monitor at x=4000 streamed into 1920x1080: fit = 1728x1080 at x=96.
+        let fit = crate::convert::fit_rect(2560, 1600, 1920, 1080);
+        assert_eq!((fit.left, fit.top, fit.right, fit.bottom), (96, 0, 1824, 1080));
+        let g = Geometry {
+            mon_left: 4000, mon_top: 0, mon_w: 2560, mon_h: 1600,
+            frame_w: 1920, frame_h: 1080, fit_left: 96, fit_top: 0, fit_w: 1728, fit_h: 1080,
+        };
+        assert_eq!(g.map(0.5, 0.5), (4000 + 1280, 800));
+        // A touch inside the left black bar clamps to the monitor's left edge.
+        assert_eq!(g.map(0.0, 0.0), (4000, 0));
+        assert_eq!(g.map(1.0, 1.0), (4000 + 2559, 1599));
+    }
+}

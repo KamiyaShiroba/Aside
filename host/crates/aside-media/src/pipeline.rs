@@ -38,11 +38,49 @@ pub struct EncodedFrame {
     pub encoded_at: i64,
 }
 
+/// Where the streamed picture comes from, for mapping client coordinates back to the desktop.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Geometry {
+    /// Captured monitor in virtual-desktop pixels (physical; process must be DPI aware).
+    pub mon_left: i32,
+    pub mon_top: i32,
+    pub mon_w: i32,
+    pub mon_h: i32,
+    /// Encoded frame size.
+    pub frame_w: i32,
+    pub frame_h: i32,
+    /// Where the monitor image sits inside the frame (the rest is letterbox).
+    pub fit_left: i32,
+    pub fit_top: i32,
+    pub fit_w: i32,
+    pub fit_h: i32,
+}
+
+impl Geometry {
+    /// Normalised frame coordinates (0..1) -> virtual-desktop pixel on the captured monitor.
+    pub fn map(&self, nx: f32, ny: f32) -> (i32, i32) {
+        let fx = (nx.clamp(0.0, 1.0) * self.frame_w as f32).clamp(self.fit_left as f32, (self.fit_left + self.fit_w) as f32);
+        let fy = (ny.clamp(0.0, 1.0) * self.frame_h as f32).clamp(self.fit_top as f32, (self.fit_top + self.fit_h) as f32);
+        let mx = (fx - self.fit_left as f32) * self.mon_w as f32 / self.fit_w.max(1) as f32;
+        let my = (fy - self.fit_top as f32) * self.mon_h as f32 / self.fit_h.max(1) as f32;
+        (
+            self.mon_left + (mx as i32).clamp(0, self.mon_w - 1),
+            self.mon_top + (my as i32).clamp(0, self.mon_h - 1),
+        )
+    }
+
+    /// A normalised size (e.g. touch contact axis) -> pixels on the monitor.
+    pub fn scale(&self, n: f32) -> i32 {
+        (n * self.frame_w as f32 * self.mon_w as f32 / self.fit_w.max(1) as f32) as i32
+    }
+}
+
 pub struct VideoPipeline {
     stop: Arc<AtomicBool>,
     idr: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     pub description: String,
+    pub geometry: Geometry,
 }
 
 /// Re-encode the last frame when nothing changed for this long (keeps the stream alive).
@@ -52,7 +90,7 @@ impl VideoPipeline {
     pub fn start(params: VideoParams, sink: impl FnMut(EncodedFrame) + Send + 'static) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let idr = Arc::new(AtomicBool::new(false));
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<String>>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(String, Geometry)>>();
         let (s, i) = (stop.clone(), idr.clone());
         let thread = std::thread::Builder::new()
             .name("aside-video".into())
@@ -62,8 +100,8 @@ impl VideoPipeline {
                     let _ = ready_tx.send(Err(e));
                 }
             })?;
-        let description = ready_rx.recv().map_err(|_| anyhow!("video thread exited during start-up"))??;
-        Ok(Self { stop, idr, thread: Some(thread), description })
+        let (description, geometry) = ready_rx.recv().map_err(|_| anyhow!("video thread exited during start-up"))??;
+        Ok(Self { stop, idr, thread: Some(thread), description, geometry })
     }
 
     pub fn request_idr(&self) {
@@ -85,7 +123,7 @@ fn run(
     mut sink: impl FnMut(EncodedFrame),
     stop: Arc<AtomicBool>,
     idr: Arc<AtomicBool>,
-    ready: &mpsc::Sender<Result<String>>,
+    ready: &mpsc::Sender<Result<(String, Geometry)>>,
 ) -> Result<()> {
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
@@ -120,15 +158,30 @@ fn run(
         if p.full_range { "full" } else { "limited" }
     );
     tracing::info!("video: {desc}");
-    let _ = ready.send(Ok(desc));
+    let fit = crate::convert::fit_rect(cw, ch, ow, oh);
+    let geometry = Geometry {
+        mon_left: mon.rect.left,
+        mon_top: mon.rect.top,
+        mon_w: mon.rect.right - mon.rect.left,
+        mon_h: mon.rect.bottom - mon.rect.top,
+        frame_w: ow as i32,
+        frame_h: oh as i32,
+        fit_left: fit.left,
+        fit_top: fit.top,
+        fit_w: fit.right - fit.left,
+        fit_h: fit.bottom - fit.top,
+    };
+    let _ = ready.send(Ok((desc, geometry)));
 
     let frame_dur = 10_000_000 / p.fps.max(1) as i64;
-    let min_gap = Duration::from_micros(1_000_000 / p.fps.max(1) as u64 * 9 / 10);
     let t0 = now_100ns();
     let mut need_input = 0u32;
     let mut next_nv12 = 0usize;
     let mut last_nv12: Option<usize> = None;
     let mut last_feed = Instant::now() - Duration::from_secs(10);
+    let interval = Duration::from_nanos(1_000_000_000 / p.fps.max(1) as u64);
+    let mut next_due = Instant::now();
+    let mut pending: Option<crate::capture::CapturedFrame> = None;
     let mut inflight: HashMap<i64, i64> = HashMap::new();
     let mut last_sample_time = -1i64;
 
@@ -146,19 +199,21 @@ fn run(
             }
         }
 
-        // Keep only the newest captured frame.
-        let mut newest = None;
+        // Keep only the newest captured frame; it stays pending until its slot is due
+        // (never dropped just because it arrived a little early).
         while let Ok(cf) = rx.try_recv() {
-            if let Some(old) = newest.replace(cf) {
+            if let Some(old) = pending.replace(cf) {
                 let old: crate::capture::CapturedFrame = old;
                 ring.0.release(old.slot);
             }
         }
 
-        let paced = last_feed.elapsed() >= min_gap;
+        // Deadline pacing: one frame per `interval` on average, early by up to a quarter interval.
+        let now_i = Instant::now();
+        let paced = now_i + interval / 4 >= next_due;
         let mut fed = false;
         if need_input > 0 && paced {
-            if let Some(cf) = newest.take() {
+            if let Some(cf) = pending.take() {
                 conv.convert(cf.slot, next_nv12)?;
                 ring.0.release(cf.slot);
                 feed(&enc, &idr, &nv12[next_nv12], cf.arrived - t0, frame_dur, &mut last_sample_time, &mut inflight, cf.arrived)?;
@@ -173,13 +228,11 @@ fn run(
                 }
             }
         }
-        if let Some(cf) = newest {
-            // Not consumed this round (pacing / encoder busy): drop it, a newer one will come.
-            ring.0.release(cf.slot);
-        }
         if fed {
             need_input -= 1;
             last_feed = Instant::now();
+            // Advance the schedule; if we fell behind (static screen, stall), restart from now.
+            next_due = (next_due + interval).max(last_feed - interval / 2);
         } else {
             std::thread::sleep(Duration::from_micros(500));
         }

@@ -57,12 +57,24 @@ name = "aside-devhost"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "aside-input",
  "aside-media",
  "aside-proto",
  "rsa",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows",
+]
+
+[[package]]
+name = "aside-input"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "tracing",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

@@ -6,7 +6,7 @@ use std::time::Duration;
 use aside_media::{gpu, Codec, VideoParams, VideoPipeline};
 
 fn main() -> anyhow::Result<()> {
-    let monitor = gpu::display_by_adapter_string("Virtual Display Driver");
+    let monitor = std::env::var("ASIDE_MONITOR").ok().or_else(|| gpu::display_by_adapter_string("Virtual Display Driver"));
     println!("monitor: {monitor:?}");
     let stats = Arc::new(Mutex::new((0u32, 0u32, 0u64, Vec::<f64>::new(), Vec::<u8>::new())));
     let s = stats.clone();
