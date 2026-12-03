@@ -108,6 +108,89 @@ fn lef(b: &[u8], o: usize) -> f32 {
     f32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
 
+impl TouchEventType {
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Hover => 0,
+            Self::Down => 1,
+            Self::Up => 2,
+            Self::Move => 3,
+            Self::Cancel => 4,
+            Self::ButtonOnly => 5,
+            Self::HoverLeave => 6,
+            Self::CancelAll => 7,
+        }
+    }
+}
+
+/// Encodes one input packet in the format `parse` reads (the Aside client sends these).
+pub fn encode(ev: &InputEvent) -> Vec<u8> {
+    let mut body = Vec::with_capacity(32);
+    let magic = match ev {
+        InputEvent::Key { vk, down, flags, modifiers } => {
+            body.push(*flags);
+            body.extend_from_slice(&vk.to_le_bytes());
+            body.extend_from_slice(&[*modifiers, 0, 0]);
+            if *down { MAGIC_KEY_DOWN } else { MAGIC_KEY_UP }
+        }
+        InputEvent::Text(t) => {
+            body.extend_from_slice(t.as_bytes());
+            MAGIC_UTF8
+        }
+        InputEvent::MouseRel { dx, dy } => {
+            body.extend_from_slice(&dx.to_be_bytes());
+            body.extend_from_slice(&dy.to_be_bytes());
+            MAGIC_MOUSE_REL
+        }
+        InputEvent::MouseAbs { x, y, width, height } => {
+            for v in [*x, *y, 0, *width, *height] {
+                body.extend_from_slice(&v.to_be_bytes());
+            }
+            MAGIC_MOUSE_ABS
+        }
+        InputEvent::Button { button, down } => {
+            body.push(*button);
+            if *down { MAGIC_BUTTON_DOWN } else { MAGIC_BUTTON_UP }
+        }
+        InputEvent::Scroll(v) => {
+            body.extend_from_slice(&v.to_be_bytes());
+            body.extend_from_slice(&v.to_be_bytes());
+            body.extend_from_slice(&[0, 0]);
+            MAGIC_SCROLL
+        }
+        InputEvent::HScroll(v) => {
+            body.extend_from_slice(&v.to_be_bytes());
+            MAGIC_HSCROLL
+        }
+        InputEvent::Touch { event, pointer_id, rotation, x, y, pressure_or_distance, area_major, area_minor } => {
+            body.extend_from_slice(&[event.code(), 0]);
+            body.extend_from_slice(&rotation.to_le_bytes());
+            body.extend_from_slice(&pointer_id.to_le_bytes());
+            for f in [*x, *y, *pressure_or_distance, *area_major, *area_minor] {
+                body.extend_from_slice(&f.to_le_bytes());
+            }
+            MAGIC_TOUCH
+        }
+        InputEvent::Pen { event, tool, buttons, x, y, pressure_or_distance, rotation, tilt, area_major, area_minor } => {
+            body.extend_from_slice(&[event.code(), *tool, *buttons, 0]);
+            for f in [*x, *y, *pressure_or_distance] {
+                body.extend_from_slice(&f.to_le_bytes());
+            }
+            body.extend_from_slice(&rotation.to_le_bytes());
+            body.extend_from_slice(&[*tilt, 0]);
+            for f in [*area_major, *area_minor] {
+                body.extend_from_slice(&f.to_le_bytes());
+            }
+            MAGIC_PEN
+        }
+        InputEvent::Ignored(m) => *m,
+    };
+    let mut p = ((4 + body.len()) as u32).to_be_bytes().to_vec();
+    p.extend_from_slice(&magic.to_le_bytes());
+    p.extend_from_slice(&body);
+    p
+}
+
 /// Parses one input packet. Returns None for malformed packets (they are dropped).
 pub fn parse(p: &[u8]) -> Option<InputEvent> {
     if p.len() < 8 {
@@ -250,5 +333,24 @@ mod tests {
         assert_eq!(parse(&pkt(MAGIC_MOUSE_REL, &[0, 1])), None);
         // haptics enable is ignored
         assert_eq!(parse(&pkt(MAGIC_HAPTICS, &1u16.to_le_bytes())), Some(InputEvent::Ignored(MAGIC_HAPTICS)));
+    }
+
+    #[test]
+    fn encode_roundtrips() {
+        let events = [
+            InputEvent::Key { vk: 0x41, down: true, flags: 0, modifiers: MOD_SHIFT | MOD_CTRL },
+            InputEvent::Key { vk: 0x0D, down: false, flags: 0, modifiers: 0 },
+            InputEvent::Text("你好".into()),
+            InputEvent::MouseRel { dx: -3, dy: 9 },
+            InputEvent::MouseAbs { x: 100, y: 200, width: 32767, height: 32767 },
+            InputEvent::Button { button: 3, down: true },
+            InputEvent::Scroll(-120),
+            InputEvent::HScroll(120),
+            InputEvent::Touch { event: TouchEventType::Move, pointer_id: 7, rotation: 45, x: 0.25, y: 0.5, pressure_or_distance: 0.3, area_major: 0.01, area_minor: 0.008 },
+            InputEvent::Pen { event: TouchEventType::Hover, tool: 2, buttons: 1, x: 0.9, y: 0.1, pressure_or_distance: 0.0, rotation: 270, tilt: 40, area_major: 0.0, area_minor: 0.0 },
+        ];
+        for e in events {
+            assert_eq!(parse(&encode(&e)), Some(e.clone()), "{e:?}");
+        }
     }
 }

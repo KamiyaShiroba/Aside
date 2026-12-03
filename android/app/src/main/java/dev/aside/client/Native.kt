@@ -73,4 +73,16 @@ object Native {
     external fun streamViewOnly(on: Boolean)
     /** JSON stream::StreamStats ("{}" when not streaming). */
     external fun streamStats(): String
+
+    // Input for the PC (StreamInput). x / y / sizes normalised to the video; -1 = unknown angle.
+    external fun inputTouch(type: Int, pointerId: Int, x: Float, y: Float, pressure: Float, major: Float, minor: Float, rotationDeg: Int)
+    external fun inputPen(type: Int, tool: Int, buttons: Int, x: Float, y: Float, pressure: Float, rotationDeg: Int, tiltDeg: Int)
+    external fun inputKey(windowsVk: Int, down: Boolean, modifiers: Int)
+    external fun inputMouseMove(x: Float, y: Float)
+    /** Relative mouse movement in tablet pixels (captured touchpad / mouse). */
+    external fun inputMouseRel(dx: Int, dy: Int)
+    external fun inputMouseButton(button: Int, down: Boolean)
+    external fun inputScroll(vertical: Int, horizontal: Int)
+    /** Sends the input queued since the last flush as one datagram. */
+    external fun inputFlush()
 }

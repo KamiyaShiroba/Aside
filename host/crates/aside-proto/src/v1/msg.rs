@@ -112,6 +112,10 @@ pub struct StreamInfo {
     pub codec: String,
     /// Host session's UDP port (feedback goes there).
     pub udp_port: u16,
+    /// Host session's UDP port for input (its own socket, like Moonlight's separate control
+    /// channel: input sharing the video socket disturbed the video). 0 = use `udp_port`.
+    #[serde(default)]
+    pub input_port: u16,
     /// AES-128-GCM session key, base64.
     pub key: String,
     pub epoch: u16,

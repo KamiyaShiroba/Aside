@@ -60,6 +60,7 @@ import dev.aside.client.HostPrefs
 import dev.aside.client.Native
 import dev.aside.client.R
 import dev.aside.client.StreamDevice
+import dev.aside.client.StreamInput
 import dev.aside.client.StreamStats
 import dev.aside.client.WifiLink
 import dev.aside.client.parseStreamStats
@@ -81,6 +82,9 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
     var scale by remember { mutableIntStateOf(HostPrefs.scale(context, host.id)) }
     var fpsCap by remember { mutableIntStateOf(HostPrefs.fps(context, host.id)) }
     var bitrate by remember { mutableIntStateOf(HostPrefs.bitrate(context, host.id)) }
+    var viewOnly by remember { mutableStateOf(HostPrefs.viewOnly(context, host.id)) }
+    // Read from the input listeners (outside composition): always the latest values.
+    val inputAllowed = androidx.compose.runtime.rememberUpdatedState(!viewOnly && !host.inputBlocked && !stats.inputBlocked)
     val wanted = wanted(device, scale, fpsCap, bitrate)
     // Bumped by "Try again": recreates the SurfaceView, which restarts the stream.
     var attempt by remember { mutableIntStateOf(0) }
@@ -134,6 +138,11 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
             AndroidView(
                 factory = { ctx ->
                     SurfaceView(ctx).apply {
+                        val input = StreamInput(this) { inputAllowed.value }.also { it.attach() }
+                        addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
+                            override fun onViewAttachedToWindow(v: android.view.View) {}
+                            override fun onViewDetachedFromWindow(v: android.view.View) = input.detach()
+                        })
                         holder.addCallback(object : SurfaceHolder.Callback {
                             override fun surfaceCreated(h: SurfaceHolder) {
                                 val p = wanted(device, HostPrefs.scale(ctx, host.id), HostPrefs.fps(ctx, host.id), HostPrefs.bitrate(ctx, host.id))
@@ -204,6 +213,9 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
                 onScale = { scale = it; HostPrefs.setScale(context, host.id, it); apply(wanted(device, it, fpsCap, bitrate)) },
                 onFps = { fpsCap = it; HostPrefs.setFps(context, host.id, it); apply(wanted(device, scale, it, bitrate)) },
                 onBitrate = { bitrate = it; HostPrefs.setBitrate(context, host.id, it); apply(wanted(device, scale, fpsCap, it)) },
+                viewOnly = viewOnly || host.inputBlocked || stats.inputBlocked,
+                viewOnlyLocked = host.inputBlocked || stats.inputBlocked,
+                onViewOnly = { viewOnly = it; HostPrefs.setViewOnly(context, host.id, it); Native.streamViewOnly(it) },
                 modifier = Modifier.align(Alignment.TopEnd).padding(top = 52.dp, end = 8.dp),
             )
         }
@@ -232,7 +244,8 @@ private val BITRATES = listOf(0, 20_000, 40_000, 60_000, 80_000, 100_000, 150_00
 @Composable
 private fun StreamMenu(
     d: StreamDevice, scale: Int, fpsCap: Int, bitrate: Int, now: Wanted,
-    onScale: (Int) -> Unit, onFps: (Int) -> Unit, onBitrate: (Int) -> Unit, modifier: Modifier,
+    onScale: (Int) -> Unit, onFps: (Int) -> Unit, onBitrate: (Int) -> Unit,
+    viewOnly: Boolean, viewOnlyLocked: Boolean, onViewOnly: (Boolean) -> Unit, modifier: Modifier,
 ) {
     Column(
         modifier.widthIn(max = 420.dp).clip(RoundedCornerShape(16.dp)).background(Color(0xE6202020)).padding(16.dp),
@@ -253,14 +266,21 @@ private fun StreamMenu(
                 Chip(label, v == bitrate) { onBitrate(v) }
             }
         }
-        // Above ~150 Mbps big frames start overflowing typical Wi-Fi routers (2026-12-03 tests).
+        // Above ~100 Mbps big frames start overflowing typical Wi-Fi routers (2026-12-03 tests).
         if (now.bitrateKbps > RECOMMENDED_MAX_KBPS) {
             Text(stringResource(R.string.stream_menu_bitrate_high), color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp)
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(stringResource(R.string.host_view_only), color = Color.White, fontSize = 14.sp)
+                if (viewOnlyLocked) Text(stringResource(R.string.host_view_only_locked), color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp)
+            }
+            androidx.compose.material3.Switch(checked = viewOnly, enabled = !viewOnlyLocked, onCheckedChange = onViewOnly)
         }
     }
 }
 
-private const val RECOMMENDED_MAX_KBPS = 150_000
+private const val RECOMMENDED_MAX_KBPS = 100_000
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable

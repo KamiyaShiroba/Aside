@@ -111,6 +111,13 @@ struct Shared {
     last_video_ms: AtomicU64,
     t0: Instant,
     render: Arc<RenderCounter>,
+    /// Sequence numbers of client datagrams (feedback and input share one counter).
+    seq: AtomicU32,
+    /// The video socket, for sending input from the UI thread.
+    udp: std::sync::OnceLock<Arc<UdpSocket>>,
+    /// Input goes out on its own socket to the session's input port (Moonlight keeps input off
+    /// the video socket too; sharing it disturbed the video while the user was touching).
+    input_udp: UdpSocket,
 }
 
 impl Shared {
@@ -127,7 +134,18 @@ impl Shared {
 pub struct Stream {
     shared: Arc<Shared>,
     cmds: mpsc::UnboundedSender<Msg>,
+    input: Mutex<InputBatch>,
 }
+
+/// Input events waiting to be sent together (concatenated packets; each is length-prefixed).
+#[derive(Default)]
+struct InputBatch {
+    events: Vec<u8>,
+    critical: bool,
+}
+
+/// Room for input events in one datagram (well under the 1408-byte video packets).
+const INPUT_BATCH_MAX: usize = 1200;
 
 impl Stream {
     pub fn stats_json(&self) -> String {
@@ -136,6 +154,50 @@ impl Stream {
 
     pub fn change(&self, c: StreamChange) {
         let _ = self.cmds.send(Msg::Stream(c));
+    }
+
+    /// Queues one input event; `flush_input` sends the batch. Every packet the tablet sends
+    /// costs Wi-Fi airtime the video needs: one datagram per touch dispatch (all fingers, all
+    /// intermediate pen samples) instead of one per event (1000+ packets/s with a pen made the
+    /// video lose frames).
+    pub fn send_input(&self, ev: &aside_proto::input::InputEvent) {
+        use aside_proto::input::{InputEvent, TouchEventType};
+        let packet = aside_proto::input::encode(ev);
+        let mut b = self.input.lock().unwrap();
+        if b.events.len() + packet.len() > INPUT_BATCH_MAX {
+            let full = std::mem::take(&mut *b);
+            self.send_batch(full);
+        }
+        // Presses, releases, keys and buttons must arrive; a lost move is replaced by the next.
+        b.critical |= match ev {
+            InputEvent::Touch { event, .. } | InputEvent::Pen { event, .. } => !matches!(event, TouchEventType::Move | TouchEventType::Hover),
+            InputEvent::MouseAbs { .. } | InputEvent::MouseRel { .. } | InputEvent::Scroll(_) | InputEvent::HScroll(_) => false,
+            _ => true,
+        };
+        b.events.extend_from_slice(&packet);
+    }
+
+    /// Sends the queued input as one datagram (twice if it holds a press / release / key).
+    pub fn flush_input(&self) {
+        let b = std::mem::take(&mut *self.input.lock().unwrap());
+        if !b.events.is_empty() {
+            self.send_batch(b);
+        }
+    }
+
+    fn send_batch(&self, b: InputBatch) {
+        let udp = &self.shared.input_udp;
+        if self.shared.udp.get().is_none() {
+            return;
+        }
+        let k = self.shared.keying.lock().unwrap();
+        let Some(k) = k.as_ref() else { return };
+        let n = self.shared.seq.fetch_add(1, Ordering::Relaxed);
+        let d = media::input(&k.cipher, n, &b.events);
+        let _ = udp.send(&d);
+        if b.critical {
+            let _ = udp.send(&d);
+        }
     }
 
     pub fn set_view_only(&self, v: bool) {
@@ -177,6 +239,9 @@ pub fn start(core: &'static Core, host_id: &str, req: StartRequest, decoder: Box
         last_video_ms: AtomicU64::new(0),
         t0: Instant::now(),
         render,
+        seq: AtomicU32::new(1),
+        udp: std::sync::OnceLock::new(),
+        input_udp: UdpSocket::bind("0.0.0.0:0").expect("input socket"),
     });
     let (tx, rx) = mpsc::unbounded_channel();
     let host_id = host_id.to_string();
@@ -193,7 +258,7 @@ pub fn start(core: &'static Core, host_id: &str, req: StartRequest, decoder: Box
         }
         sh.stop.store(true, Ordering::Release);
     });
-    Stream { shared, cmds: tx }
+    Stream { shared, cmds: tx, input: Mutex::new(InputBatch::default()) }
 }
 
 /// No picture (not even heartbeats) for this long: reopen the connection.
@@ -293,6 +358,9 @@ fn apply_info(shared: &Shared, udp: &UdpSocket, host: SocketAddr, info: StreamIn
         .context("bad session key")?;
     // Feedback goes to the session process's port (a new process may have a new one).
     udp.connect(SocketAddr::new(host.ip(), info.udp_port))?;
+    // Input to its own port (older hosts: the video port).
+    let input_port = if info.input_port != 0 { info.input_port } else { info.udp_port };
+    shared.input_udp.connect(SocketAddr::new(host.ip(), input_port))?;
     {
         let mut infos = shared.infos.lock().unwrap();
         if new_session {
@@ -314,7 +382,8 @@ fn apply_info(shared: &Shared, udp: &UdpSocket, host: SocketAddr, info: StreamIn
 }
 
 /// Feedback datagram (keep-alive / keyframe request) with the current key.
-fn send_feedback(udp: &UdpSocket, shared: &Shared, seq: &AtomicU32, kind: u8) {
+fn send_feedback(udp: &UdpSocket, shared: &Shared, kind: u8) {
+    let seq = &shared.seq;
     let k = shared.keying.lock().unwrap();
     if let Some(k) = k.as_ref() {
         let n = seq.fetch_add(1, Ordering::Relaxed);
@@ -338,11 +407,11 @@ async fn control(core: &'static Core, host_id: &str, mut req: StartRequest, deco
     apply_info(&shared, &udp, conn.addr, info, true)?;
     shared.saw_video();
 
-    let seq = Arc::new(AtomicU32::new(1));
-    send_feedback(&udp, &shared, &seq, media::KIND_KEEPALIVE);
+    let _ = shared.udp.set(udp.clone());
+    send_feedback(&udp, &shared, media::KIND_KEEPALIVE);
     let receiver = {
-        let (udp, shared, seq) = (udp.try_clone()?, shared.clone(), seq.clone());
-        std::thread::Builder::new().name("aside-video-recv".into()).spawn(move || receive(udp, decoder, shared, seq))?
+        let (udp, shared) = (udp.try_clone()?, shared.clone());
+        std::thread::Builder::new().name("aside-video-recv".into()).spawn(move || receive(udp, decoder, shared))?
     };
 
     let result: Result<()> = 'session: loop {
@@ -374,7 +443,7 @@ async fn control(core: &'static Core, host_id: &str, mut req: StartRequest, deco
                     if let Err(e) = apply_info(&shared, &udp, conn.addr, info, true) {
                         break 'session Err(e);
                     }
-                    send_feedback(&udp, &shared, &seq, media::KIND_KEEPALIVE);
+                    send_feedback(&udp, &shared, media::KIND_KEEPALIVE);
                     shared.stats.lock().unwrap().reconnecting = false;
                     continue 'session;
                 }
@@ -471,7 +540,7 @@ struct Queued {
 }
 
 /// Network side: receive, decrypt, reassemble, repair. Never blocks on the decoder.
-fn receive(udp: UdpSocket, decoder: Box<dyn Decoder>, shared: Arc<Shared>, seq: Arc<AtomicU32>) {
+fn receive(udp: UdpSocket, decoder: Box<dyn Decoder>, shared: Arc<Shared>) {
     let _ = udp.set_read_timeout(Some(KEEPALIVE));
     let mut last_keepalive = Instant::now();
     let mut stall_handled = false;
@@ -524,7 +593,25 @@ fn receive(udp: UdpSocket, decoder: Box<dyn Decoder>, shared: Arc<Shared>, seq: 
                 bytes += n as u64;
                 // Packets of an epoch / session we've moved away from (or not yet keyed).
                 let Some(ra) = r.as_mut().filter(|_| VideoHeader::parse(&buf[..n]).is_some_and(|h| h.epoch == epoch)) else { continue };
-                match ra.push(&mut buf[..n]) {
+                let event = ra.push(&mut buf[..n]);
+                // Loss first: a frame given up on is noticed while the *next* frame completes, and
+                // that next frame references the lost one. Deciding after handing it to the decoder
+                // put garbled colour blocks on screen until the next keyframe.
+                if ra.stats.lost_frames > lost_seen {
+                    let partial = ra.loss_log.len();
+                    for l in ra.loss_log.drain(..) {
+                        log::info!("unrecoverable {l}");
+                    }
+                    let n = ra.stats.lost_frames - lost_seen;
+                    log::info!(
+                        "lost {n} frame(s) ({partial} incomplete, {} never seen), asking for a keyframe; FEC repaired {} shards so far",
+                        n as usize - partial.min(n as usize),
+                        repaired_base + ra.stats.recovered_shards
+                    );
+                    lost_seen = ra.stats.lost_frames;
+                    want_idr(true);
+                }
+                match event {
                     Some(Event::Frame(f)) => {
                         shared.saw_video();
                         idle = false;
@@ -560,20 +647,6 @@ fn receive(udp: UdpSocket, decoder: Box<dyn Decoder>, shared: Arc<Shared>, seq: 
                     }
                     None => {}
                 }
-                if ra.stats.lost_frames > lost_seen {
-                    let partial = ra.loss_log.len();
-                    for l in ra.loss_log.drain(..) {
-                        log::info!("unrecoverable {l}");
-                    }
-                    let n = ra.stats.lost_frames - lost_seen;
-                    log::info!(
-                        "lost {n} frame(s) ({partial} incomplete, {} never seen), asking for a keyframe; FEC repaired {} shards so far",
-                        n as usize - partial.min(n as usize),
-                        repaired_base + ra.stats.recovered_shards
-                    );
-                    lost_seen = ra.stats.lost_frames;
-                    want_idr(true);
-                }
             }
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
             Err(e) => {
@@ -583,7 +656,7 @@ fn receive(udp: UdpSocket, decoder: Box<dyn Decoder>, shared: Arc<Shared>, seq: 
             }
         }
         if last_keepalive.elapsed() >= KEEPALIVE {
-            send_feedback(&udp, &shared, &seq, media::KIND_KEEPALIVE);
+            send_feedback(&udp, &shared, media::KIND_KEEPALIVE);
             last_keepalive = Instant::now();
         }
         let since = shared.since_video();
@@ -606,7 +679,7 @@ fn receive(udp: UdpSocket, decoder: Box<dyn Decoder>, shared: Arc<Shared>, seq: 
             // Recover from a long-term reference when we have decoded anything in this session;
             // a keyframe when not, or when recovery requests go unanswered.
             let recover = shared.last_good.load(Ordering::Acquire) > 0 && recover_tries < RECOVER_TRIES;
-            send_feedback(&udp, &shared, &seq, if recover { media::KIND_RECOVER } else { media::KIND_IDR_REQUEST });
+            send_feedback(&udp, &shared, if recover { media::KIND_RECOVER } else { media::KIND_IDR_REQUEST });
             if recover {
                 recover_tries += 1;
             }

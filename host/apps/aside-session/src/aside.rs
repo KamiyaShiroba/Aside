@@ -16,6 +16,8 @@ use tokio::sync::mpsc;
 
 use crate::stream::{send_paced, SEND_BUFFER};
 
+/// Measured on the test router with 1408-byte datagrams: 300 Mbit/s stayed loss-free at 100 Mbit/s
+/// streams where 800 (the Moonlight path's value) lost frames again (2026-12-03).
 const ASIDE_PACE_MBPS: f64 = 300.0;
 /// Pace while catching up on a backlog, relative to the normal pace. Not unpaced: 2 Gbit/s
 /// catch-up bursts overflowed the access point's queue (burst loss, 2026-12-03).
@@ -92,6 +94,7 @@ fn start_video(
     mut pk: Packetizer,
     key_b64: &str,
     port: u16,
+    input_port: u16,
 ) -> Result<Video> {
     let (params, codec) = plan(req, monitor)?;
     let (tx, rx) = std::sync::mpsc::channel::<EncodedFrame>();
@@ -106,6 +109,7 @@ fn start_video(
         bitrate_kbps: params.bitrate_kbps,
         codec: codec.into(),
         udp_port: port,
+        input_port,
         key: key_b64.into(),
         epoch: pk.epoch,
     };
@@ -206,6 +210,27 @@ fn start_video(
     Ok(Video { pipeline, sender, info })
 }
 
+/// An input datagram: drop duplicates (critical batches arrive twice), split the batch of
+/// length-prefixed input packets and hand them to the input thread.
+fn deliver_input(seen: &mut std::collections::VecDeque<u32>, tx: &std::sync::mpsc::Sender<crate::input::Msg>, fb: media::Feedback) {
+    if seen.contains(&fb.seq) {
+        return;
+    }
+    if seen.len() == 256 {
+        seen.pop_front();
+    }
+    seen.push_back(fb.seq);
+    let mut rest = &fb.body[..];
+    while rest.len() >= 8 {
+        let n = 4 + u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+        if n > rest.len() {
+            break;
+        }
+        let _ = tx.send(crate::input::Msg::Packet(rest[..n].to_vec()));
+        rest = &rest[n..];
+    }
+}
+
 fn stop_video(v: Video) -> Packetizer {
     drop(v.pipeline);
     v.sender.join().expect("video sender panicked")
@@ -237,6 +262,13 @@ pub async fn run(
     std_sock.set_nonblocking(true)?;
     let sock = Arc::new(std_sock.try_clone()?);
     let recv = tokio::net::UdpSocket::from_std(std_sock)?;
+    // Input has its own socket (Moonlight keeps it off the video socket too).
+    let input_sock = match tokio::net::UdpSocket::bind(SocketAddr::new(start.bind, port.wrapping_add(1))).await {
+        Ok(s) => s,
+        Err(_) => tokio::net::UdpSocket::bind(SocketAddr::new(start.bind, 0)).await?,
+    };
+    let input_port = input_sock.local_addr()?.port();
+    let mut ibuf = vec![0u8; 2048];
     // Until the tablet's first keep-alive arrives, send nothing (its address isn't confirmed).
     let dest: Dest = Arc::new(Mutex::new(None));
 
@@ -246,7 +278,12 @@ pub async fn run(
     }
     let mode = monitor.as_deref().and_then(gpu::display_mode);
     let slots: Slots = Arc::default();
-    let mut video = Some(start_video(&req, monitor.as_deref(), &sock, &dest, &slots, Packetizer::new(cipher.clone(), start.epoch), &start.key, port)?);
+    let mut video = Some(start_video(&req, monitor.as_deref(), &sock, &dest, &slots, Packetizer::new(cipher.clone(), start.epoch), &start.key, port, input_port)?);
+    // Touch / pen / keyboard from the tablet -> Windows input on the virtual display.
+    let input = crate::input::InputThread::start(start.input.clone());
+    let _ = input.tx.send(crate::input::Msg::Geometry(video.as_ref().unwrap().pipeline.geometry));
+    // Input datagrams arrive twice; recently seen sequence numbers.
+    let mut seen_input: std::collections::VecDeque<u32> = std::collections::VecDeque::with_capacity(256);
     emit(SessionEvent::AsideStarted(video.as_ref().unwrap().info.clone()));
     emit(SessionEvent::Streaming { description: video.as_ref().unwrap().pipeline.description.clone() });
 
@@ -260,14 +297,23 @@ pub async fn run(
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
+                // Let go of anything the tablet was holding (keys, pen, touches).
+                let _ = input.tx.send(crate::input::Msg::Reset);
                 if let Some(v) = video.take() { stop_video(v); }
                 return Ok("stopped by daemon".into());
             }
             // Stream changes start a new session process (see the daemon); nothing to do here.
             Some(_) = changes.recv() => {}
             Some(o) = input_updates.recv() => {
-                // Input arrives with M3.4; options are only logged for now.
-                tracing::debug!("input options: {o:?}");
+                let _ = input.tx.send(crate::input::Msg::Options(o));
+            }
+            r = input_sock.recv_from(&mut ibuf) => {
+                let Ok((n, _)) = r else { continue };
+                if let Some(fb) = media::parse_feedback(&cipher, &mut ibuf[..n]) {
+                    if fb.kind == media::KIND_INPUT {
+                        deliver_input(&mut seen_input, &input.tx, fb);
+                    }
+                }
             }
             r = recv.recv_from(&mut buf) => {
                 let Ok((n, from)) = r else { continue };
@@ -276,6 +322,12 @@ pub async fn run(
                     continue;
                 };
                 last_feedback = Some(Instant::now());
+                // Input may come from another socket on the tablet: it must not redirect the video
+                // (that sent every other frame to the tablet's input socket, 2026-12-03).
+                if fb.kind == media::KIND_INPUT {
+                    deliver_input(&mut seen_input, &input.tx, fb);
+                    continue;
+                }
                 let mut d = dest.lock().unwrap();
                 if *d != Some(from) {
                     tracing::info!("sending video to {from}");

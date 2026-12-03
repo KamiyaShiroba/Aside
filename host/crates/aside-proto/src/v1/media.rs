@@ -25,6 +25,9 @@ pub const KIND_KEEPALIVE: u8 = 0x10;
 pub const KIND_IDR_REQUEST: u8 = 0x11;
 /// Lost frames: continue from a long-term reference at or before `last_good` (or a keyframe).
 pub const KIND_RECOVER: u8 = 0x12;
+/// Client -> host: one input event (`crate::input::encode` format) in the body. Sent twice;
+/// the host drops the duplicate by sequence number.
+pub const KIND_INPUT: u8 = 0x20;
 
 const FLAG_KEYFRAME: u8 = 1;
 /// Encoded from a long-term reference only: decodable after losses (see `KIND_RECOVER`).
@@ -461,20 +464,32 @@ impl Reassembler {
 /// Client -> host feedback datagram. Encrypted body: u32 `last_good`, the last frame the
 /// client decoded with nothing missing before it (0 = none yet).
 pub fn feedback(cipher: &Cipher, kind: u8, seq: u32, last_good: u32) -> Vec<u8> {
+    client_datagram(cipher, kind, seq, &last_good.to_le_bytes())
+}
+
+/// Client -> host input event datagram.
+pub fn input(cipher: &Cipher, seq: u32, event: &[u8]) -> Vec<u8> {
+    client_datagram(cipher, KIND_INPUT, seq, event)
+}
+
+fn client_datagram(cipher: &Cipher, kind: u8, seq: u32, body: &[u8]) -> Vec<u8> {
     let mut p = vec![0u8; FEEDBACK_HEADER];
     p[0] = kind;
     p[4..8].copy_from_slice(&seq.to_le_bytes());
-    p.extend_from_slice(&last_good.to_le_bytes());
+    p.extend_from_slice(body);
     cipher.seal(feedback_nonce(seq, kind), &mut p, FEEDBACK_HEADER);
     p
 }
 
 /// A checked feedback datagram.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Feedback {
     pub kind: u8,
     pub seq: u32,
+    /// Keep-alive / recovery requests: the client's last good frame.
     pub last_good: u32,
+    /// The decrypted body (for `KIND_INPUT`: the input event).
+    pub body: Vec<u8>,
 }
 
 /// Host side: checks a feedback datagram.
@@ -486,7 +501,7 @@ pub fn parse_feedback(cipher: &Cipher, buf: &mut [u8]) -> Option<Feedback> {
     let seq = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
     let body = cipher.open(feedback_nonce(seq, kind), buf, FEEDBACK_HEADER)?;
     let last_good = body.get(..4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).unwrap_or(0);
-    Some(Feedback { kind, seq, last_good })
+    Some(Feedback { kind, seq, last_good, body: body.to_vec() })
 }
 
 #[cfg(test)]
@@ -573,7 +588,11 @@ mod tests {
         let mut hb = pk.heartbeat();
         assert!(matches!(r.push(&mut hb), Some(Event::Heartbeat { frame: 1, epoch: 3 })));
         let mut fb = feedback(&c, KIND_RECOVER, 7, 1234);
-        assert_eq!(parse_feedback(&c, &mut fb), Some(Feedback { kind: KIND_RECOVER, seq: 7, last_good: 1234 }));
+        assert_eq!(parse_feedback(&c, &mut fb), Some(Feedback { kind: KIND_RECOVER, seq: 7, last_good: 1234, body: 1234u32.to_le_bytes().to_vec() }));
+        let ev = crate::input::encode(&crate::input::InputEvent::Button { button: 1, down: true });
+        let mut inp = input(&c, 9, &ev);
+        let got = parse_feedback(&c, &mut inp).unwrap();
+        assert_eq!((got.kind, got.seq, got.body), (KIND_INPUT, 9, ev));
         // The recovery flag survives the trip.
         let mut rec = pk.packetize(&[9; 10], false, true, 0);
         match r.push(&mut rec[0]) {

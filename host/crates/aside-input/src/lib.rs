@@ -19,14 +19,15 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const MAX_TOUCH_CONTACTS: usize = 10;
 
-/// Visual feedback Windows draws for synthetic pointers (pen cursor, touch dots).
-/// ASIDE_POINTER_FEEDBACK = default | indirect | none  (dev switch while we find the best look).
+/// Touch feedback Windows draws for injected touches. None by default (like Moonlight / Sunshine):
+/// the circles and trails look out of place on a second screen and are extra screen changes to
+/// encode. ASIDE_POINTER_FEEDBACK = default | indirect | none to compare.
 fn feedback_mode() -> windows::Win32::UI::Controls::POINTER_FEEDBACK_MODE {
     use windows::Win32::UI::Controls::{POINTER_FEEDBACK_INDIRECT, POINTER_FEEDBACK_NONE};
     match std::env::var("ASIDE_POINTER_FEEDBACK").unwrap_or_default().to_lowercase().as_str() {
         "indirect" => POINTER_FEEDBACK_INDIRECT,
-        "none" => POINTER_FEEDBACK_NONE,
-        _ => POINTER_FEEDBACK_DEFAULT,
+        "default" => POINTER_FEEDBACK_DEFAULT,
+        _ => POINTER_FEEDBACK_NONE,
     }
 }
 

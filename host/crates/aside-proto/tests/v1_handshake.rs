@@ -38,7 +38,7 @@ impl Drop for TestLink {
 }
 
 fn info(epoch: u16) -> StreamInfo {
-    StreamInfo { width: 1600, height: 1000, fps: 60, bitrate_kbps: 20000, codec: "hevc".into(), udp_port: 47160, key: "AAAAAAAAAAAAAAAAAAAAAA==".into(), epoch }
+    StreamInfo { width: 1600, height: 1000, fps: 60, bitrate_kbps: 20000, codec: "hevc".into(), udp_port: 47160, input_port: 0, key: "AAAAAAAAAAAAAAAAAAAAAA==".into(), epoch }
 }
 
 impl HostInfo for TestHost {

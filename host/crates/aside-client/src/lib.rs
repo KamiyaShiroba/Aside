@@ -209,6 +209,92 @@ mod jni_api {
         }
     }
 
+    fn send(ev: aside_proto::input::InputEvent) {
+        if let Some(s) = STREAM.lock().unwrap().as_ref() {
+            s.send_input(&ev);
+        }
+    }
+
+    fn touch_type(t: jni::sys::jint) -> aside_proto::input::TouchEventType {
+        use aside_proto::input::TouchEventType::*;
+        match t {
+            0 => Hover,
+            1 => Down,
+            2 => Up,
+            3 => Move,
+            4 => Cancel,
+            5 => ButtonOnly,
+            6 => HoverLeave,
+            _ => CancelAll,
+        }
+    }
+
+    fn rot(deg: jni::sys::jint) -> u16 {
+        if deg < 0 { aside_proto::input::ROT_UNKNOWN } else { (deg % 360) as u16 }
+    }
+
+    /// Native.inputTouch(type, pointerId, x, y, pressure, major, minor, rotationDeg|-1)
+    /// x, y, major, minor: normalised to the video (0..1).
+    #[no_mangle]
+    #[allow(clippy::too_many_arguments)]
+    pub extern "system" fn Java_dev_aside_client_Native_inputTouch(_env: JNIEnv, _class: JClass, t: jni::sys::jint, id: jni::sys::jint, x: f32, y: f32, pressure: f32, major: f32, minor: f32, rotation: jni::sys::jint) {
+        send(aside_proto::input::InputEvent::Touch { event: touch_type(t), pointer_id: id as u32, rotation: rot(rotation), x, y, pressure_or_distance: pressure, area_major: major, area_minor: minor });
+    }
+
+    /// Native.inputPen(type, tool 1 pen | 2 eraser, buttons, x, y, pressure, rotationDeg|-1, tiltDeg|-1)
+    #[no_mangle]
+    #[allow(clippy::too_many_arguments)]
+    pub extern "system" fn Java_dev_aside_client_Native_inputPen(_env: JNIEnv, _class: JClass, t: jni::sys::jint, tool: jni::sys::jint, buttons: jni::sys::jint, x: f32, y: f32, pressure: f32, rotation: jni::sys::jint, tilt: jni::sys::jint) {
+        let tilt = if tilt < 0 { aside_proto::input::TILT_UNKNOWN } else { tilt.min(90) as u8 };
+        send(aside_proto::input::InputEvent::Pen { event: touch_type(t), tool: tool as u8, buttons: buttons as u8, x, y, pressure_or_distance: pressure, rotation: rot(rotation), tilt, area_major: 0.0, area_minor: 0.0 });
+    }
+
+    /// Native.inputKey(windowsVk, down, modifiers MOD_*)
+    #[no_mangle]
+    pub extern "system" fn Java_dev_aside_client_Native_inputKey(_env: JNIEnv, _class: JClass, vk: jni::sys::jint, down: jni::sys::jboolean, modifiers: jni::sys::jint) {
+        send(aside_proto::input::InputEvent::Key { vk: vk as u16, down: down != 0, flags: 0, modifiers: modifiers as u8 });
+    }
+
+    /// Native.inputFlush(): sends the input queued since the last flush (one datagram).
+    #[no_mangle]
+    pub extern "system" fn Java_dev_aside_client_Native_inputFlush(_env: JNIEnv, _class: JClass) {
+        if let Some(s) = STREAM.lock().unwrap().as_ref() {
+            s.flush_input();
+        }
+    }
+
+    /// Native.inputMouseMove(x, y) normalised to the video.
+    #[no_mangle]
+    pub extern "system" fn Java_dev_aside_client_Native_inputMouseMove(_env: JNIEnv, _class: JClass, x: f32, y: f32) {
+        const R: i16 = i16::MAX;
+        let c = |v: f32| (v.clamp(0.0, 1.0) * R as f32) as i16;
+        send(aside_proto::input::InputEvent::MouseAbs { x: c(x), y: c(y), width: R, height: R });
+    }
+
+    /// Native.inputMouseRel(dx, dy): relative movement (captured touchpad / mouse).
+    #[no_mangle]
+    pub extern "system" fn Java_dev_aside_client_Native_inputMouseRel(_env: JNIEnv, _class: JClass, dx: jni::sys::jint, dy: jni::sys::jint) {
+        let c = |v: jni::sys::jint| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        send(aside_proto::input::InputEvent::MouseRel { dx: c(dx), dy: c(dy) });
+    }
+
+    /// Native.inputMouseButton(1 left | 2 middle | 3 right | 4 back | 5 forward, down)
+    #[no_mangle]
+    pub extern "system" fn Java_dev_aside_client_Native_inputMouseButton(_env: JNIEnv, _class: JClass, button: jni::sys::jint, down: jni::sys::jboolean) {
+        send(aside_proto::input::InputEvent::Button { button: button as u8, down: down != 0 });
+    }
+
+    /// Native.inputScroll(vertical, horizontal) in 1/120 notches (positive = up / right).
+    #[no_mangle]
+    pub extern "system" fn Java_dev_aside_client_Native_inputScroll(_env: JNIEnv, _class: JClass, v: jni::sys::jint, h: jni::sys::jint) {
+        if v != 0 {
+            send(aside_proto::input::InputEvent::Scroll(v.clamp(i16::MIN as i32, i16::MAX as i32) as i16));
+        }
+        if h != 0 {
+            send(aside_proto::input::InputEvent::HScroll(h.clamp(i16::MIN as i32, i16::MAX as i32) as i16));
+        }
+    }
+
     /// JSON (stream::StreamStats), or "{}" when no stream.
     #[no_mangle]
     pub extern "system" fn Java_dev_aside_client_Native_streamStats(mut env: JNIEnv, _class: JClass) -> jstring {

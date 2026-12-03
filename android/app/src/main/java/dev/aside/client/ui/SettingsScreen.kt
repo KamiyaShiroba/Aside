@@ -1,5 +1,15 @@
 package dev.aside.client.ui
 
+import androidx.compose.foundation.clickable
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import dev.aside.client.KeyService
+import dev.aside.client.PenAction
+import dev.aside.client.PenButton
+import dev.aside.client.PenButtons
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -41,6 +51,25 @@ fun SettingsScreen() {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item { Text(stringResource(R.string.settings_title), fontSize = 30.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 8.dp)) }
+            item { SectionTitle(stringResource(R.string.settings_keyboard)) }
+            item { KeyPassThroughRow() }
+            item {
+                Text(stringResource(R.string.settings_key_passthrough_hint), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 6.dp))
+            }
+            item { SectionTitle(stringResource(R.string.settings_pen_buttons)) }
+            item {
+                Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface) {
+                    Column {
+                        PenButton.entries.forEachIndexed { i, b ->
+                            if (i > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(start = 20.dp))
+                            PenButtonRow(b)
+                        }
+                    }
+                }
+            }
+            item {
+                Text(stringResource(R.string.settings_pen_buttons_hint), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 6.dp))
+            }
             item { SectionTitle(stringResource(R.string.settings_about)) }
             item {
                 Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface) {
@@ -53,6 +82,72 @@ fun SettingsScreen() {
             }
         }
     }
+}
+
+@Composable
+private fun KeyPassThroughRow() {
+    val context = LocalContext.current
+    var on by remember { mutableStateOf(KeyService.enabled(context)) }
+    // Back from Android's accessibility settings: re-check.
+    androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
+        on = KeyService.enabled(context)
+        onPauseOrDispose { }
+    }
+    Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 60.dp).clickable {
+                context.startActivity(android.content.Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }.padding(horizontal = 20.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(stringResource(R.string.settings_key_passthrough), fontSize = 16.sp, modifier = Modifier.weight(1f))
+            Text(
+                stringResource(if (on) R.string.settings_key_on else R.string.settings_key_off),
+                color = if (on) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
+                fontSize = 15.sp,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PenButtonRow(b: PenButton) {
+    val context = LocalContext.current
+    var action by remember { mutableStateOf(PenButtons.action(context, b)) }
+    var open by remember { mutableStateOf(false) }
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 60.dp).clickable { open = true }.padding(horizontal = 20.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(stringResource(penButtonLabel(b)), fontSize = 16.sp, modifier = Modifier.weight(1f))
+        Box {
+            Text(stringResource(penActionLabel(action)), color = MaterialTheme.colorScheme.primary, fontSize = 15.sp)
+            DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                PenAction.entries.forEach { a ->
+                    DropdownMenuItem(
+                        text = { Text(stringResource(penActionLabel(a))) },
+                        onClick = { action = a; PenButtons.set(context, b, a); open = false },
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun penButtonLabel(b: PenButton) = when (b) {
+    PenButton.UPPER -> R.string.pen_button_upper
+    PenButton.LOWER -> R.string.pen_button_lower
+    PenButton.SEPARATE -> R.string.pen_button_separate
+}
+
+private fun penActionLabel(a: PenAction) = when (a) {
+    PenAction.ERASER_HOLD -> R.string.pen_action_eraser
+    PenAction.BARREL_HOLD -> R.string.pen_action_barrel
+    PenAction.RIGHT_CLICK -> R.string.pen_action_right_click
+    PenAction.UNDO -> R.string.pen_action_undo
+    PenAction.REDO -> R.string.pen_action_redo
+    PenAction.PASS_THROUGH -> R.string.pen_action_pass
+    PenAction.NONE -> R.string.pen_action_none
 }
 
 @Composable
