@@ -47,6 +47,18 @@ object Native {
     external fun discoveryStart()
     external fun discoveryStop()
 
+    /** Pull-to-refresh: re-checks every host now. Blocking. */
+    external fun refresh()
+
     /** Current hosts as a JSON array (aside-client hosts::HostView). */
     external fun hosts(): String
+
+    /** Pair with a scanned `aside://pair?...` code. Blocking; returns pair::PairResult JSON. */
+    external fun pairQr(uri: String): String
+
+    /** Pair with a discovered host's 6-digit code. Blocking; returns pair::PairResult JSON. */
+    external fun pairCode(hostId: String, code: String): String
+
+    /** Forget a paired host on this tablet. */
+    external fun forget(hostId: String)
 }

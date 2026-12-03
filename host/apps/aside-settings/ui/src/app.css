@@ -105,3 +105,20 @@ html.no-glass body { background: var(--solid-window); }
 .offline { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; flex: 1; padding: 40px; text-align: center; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 .error-banner { margin-bottom: 14px; }
+
+.page-head { display: flex; align-items: center; gap: 16px; margin-bottom: 22px; }
+.page-head h1 { flex: 1; margin: 0; }
+.banner-action { margin-top: 10px; }
+
+/* Pairing dialog */
+.pair { display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; }
+.pair-step { margin: 0; color: var(--text-2); font-size: 13px; line-height: 1.5; }
+.pair-qr { display: grid; place-items: center; width: 220px; height: 220px; padding: 10px; border-radius: 12px; background: #fff; }
+.pair-qr img { width: 100%; height: 100%; image-rendering: pixelated; }
+.pair-qr span { color: #555; font-size: 13px; }
+.pair-code { font-family: var(--font-display); font-size: 34px; font-weight: 600; letter-spacing: .12em; font-variant-numeric: tabular-nums; }
+.pair-code span { display: inline-block; width: .3em; }
+.pair-warn { margin: 0; color: #c42b1c; font-size: 13px; }
+.pair-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; margin-top: 6px; font-size: 12.5px; color: var(--text-2); }
+.pair-done { display: flex; flex-direction: column; align-items: center; gap: 8px; text-align: center; }
+.pair-done-icon { color: var(--accent); }

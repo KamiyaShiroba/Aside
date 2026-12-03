@@ -25,6 +25,40 @@
     <string name="cd_expand">Expand</string>
     <string name="cd_collapse">Collapse</string>
 
+    <string name="pair_title">Add computer</string>
+    <string name="pair_scan_hint">On your PC, open Aside → Add a device, then point the camera at the QR code.</string>
+    <string name="pair_use_code">Use a pairing code instead</string>
+    <string name="pair_camera_needed">Camera access is needed to scan the QR code.</string>
+    <string name="pair_camera_allow">Allow camera</string>
+    <string name="pair_working">Pairing…</string>
+    <string name="pair_done">Paired with %1$s</string>
+    <string name="pair_code_title">Pair with %1$s</string>
+    <string name="pair_code_hint">Enter the 6-digit code shown on the PC (Aside → Add a device).</string>
+    <string name="pair_code_label">Pairing code</string>
+    <string name="pair_submit">Pair</string>
+    <string name="pair_cancel">Cancel</string>
+    <string name="pair_err_badCode">Wrong code. %1$d attempts left.</string>
+    <string name="pair_err_badCode_none">Wrong code too many times. Make a new code on the PC.</string>
+    <string name="pair_err_closed">Pairing is not open on the PC. Open Aside → Add a device first.</string>
+    <string name="pair_err_badSecret">This QR code is out of date. Use the one the PC shows now.</string>
+    <string name="pair_err_invalidQr">Not an Aside pairing code.</string>
+    <string name="pair_err_unreachable">Can\'t reach the PC. Check that both are on the same network.</string>
+    <string name="pair_err_hostNotVerified">Couldn\'t verify the PC. Don\'t pair over this network.</string>
+    <string name="pair_err_failed">Pairing failed.</string>
+    <string name="pair_pick_title">Pick the computer</string>
+    <string name="pair_pick_none">No unpaired computer found on this network.</string>
+    <string name="computers_cert_changed">Security certificate changed, pair again</string>
+    <string name="computers_unpaired_by_host">Unpaired on the PC, pair again</string>
+    <string name="computers_offline_state">Offline</string>
+    <string name="computers_forget">Remove</string>
+    <string name="computers_forget_confirm">Remove %1$s from this tablet? You can pair again later.</string>
+    <string name="computers_connect_soon">Streaming comes in the next update.</string>
+
+    <string name="host_view_only">View only</string>
+    <string name="host_view_only_hint">Show the screen only. Touch, pen and keyboard aren\'t sent to the PC.</string>
+    <string name="host_view_only_locked">Input from this tablet is blocked on the PC (Aside settings → Devices).</string>
+    <string name="host_done">Done</string>
+
     <string name="settings_title">Settings</string>
     <string name="settings_about">About</string>
     <string name="settings_app_version">App version</string>

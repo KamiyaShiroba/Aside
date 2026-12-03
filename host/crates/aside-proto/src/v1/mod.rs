@@ -7,6 +7,7 @@ pub mod discovery;
 pub mod frame;
 pub mod identity;
 pub mod msg;
+pub mod pairing;
 pub mod server;
 pub mod tls;
 

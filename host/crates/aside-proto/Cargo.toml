@@ -30,3 +30,6 @@ serde_json.workspace = true
 uuid.workspace = true
 url.workspace = true
 tracing.workspace = true
+spake2 = "0.4"
+hmac = "0.12"
+base64 = "0.22"

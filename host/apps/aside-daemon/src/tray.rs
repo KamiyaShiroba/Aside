@@ -27,6 +27,7 @@ const ID_DISCONNECT: usize = 10;
 const ID_LOGS: usize = 20;
 const ID_RECALL: usize = 30;
 const ID_SETTINGS: usize = 40;
+const ID_ADD_DEVICE: usize = 41;
 const ID_DEVICE_BASE: usize = 1000;
 const ID_QUIT: usize = 99;
 
@@ -69,6 +70,8 @@ pub enum TrayEvent {
     SetTrusted(String, bool),
     Unpair(String),
     OpenSettings,
+    /// Settings app straight into the pairing dialog.
+    AddDevice,
     Quit,
 }
 
@@ -380,6 +383,8 @@ unsafe fn show_menu(hwnd: HWND) {
         None => s::s("tray-menu-recall"),
     });
     let _ = AppendMenuW(menu, MF_STRING, ID_RECALL, PCWSTR(recall_text.as_ptr()));
+    let add = wz(&s::s("tray-menu-add-device"));
+    let _ = AppendMenuW(menu, MF_STRING, ID_ADD_DEVICE, PCWSTR(add.as_ptr()));
     let settings = wz(&s::s("tray-menu-settings"));
     let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, PCWSTR(settings.as_ptr()));
     let logs: Vec<u16> = s::s("tray-menu-logs").encode_utf16().chain([0]).collect();
@@ -416,6 +421,7 @@ unsafe fn show_menu(hwnd: HWND) {
         ID_DISCONNECT => Some(TrayEvent::DisconnectAll),
         ID_LOGS => Some(TrayEvent::OpenLogs),
         ID_SETTINGS => Some(TrayEvent::OpenSettings),
+        ID_ADD_DEVICE => Some(TrayEvent::AddDevice),
         ID_QUIT => Some(TrayEvent::Quit),
         _ => None,
     };
@@ -465,7 +471,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_TRAY => {
                 // NOTIFYICON_VERSION_4: LOWORD(lParam) is the event.
                 let ev = (lp.0 & 0xFFFF) as u32;
-                if ev == WM_CONTEXTMENU || ev == NIN_SELECT || ev == (WM_USER + 1) || ev == WM_RBUTTONUP {
+                // Double-click (or Enter on the focused icon) opens settings; right-click is the menu.
+                const NIN_KEYSELECT: u32 = NIN_SELECT | 1; // NINF_KEY
+                if ev == WM_LBUTTONDBLCLK || ev == NIN_KEYSELECT {
+                    INNER.with(|i| {
+                        if let Some(x) = i.borrow().as_ref() {
+                            let _ = x.events.send(TrayEvent::OpenSettings);
+                        }
+                    });
+                } else if ev == WM_CONTEXTMENU {
                     show_menu(hwnd);
                 }
                 LRESULT(0)

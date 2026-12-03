@@ -24,6 +24,8 @@ const POINTER_STALE_TIMEOUT: Duration = Duration::from_secs(3);
 pub enum Msg {
     Packet(Vec<u8>),
     Geometry(Geometry),
+    /// New options from the daemon (settings changed during the session).
+    Options(InputOptions),
     /// Client gone: release everything that is held.
     Reset,
 }
@@ -54,6 +56,24 @@ struct State {
     rel_scale: f32,
     rel_acc: (f32, f32),
     pen_cursor: PenCursor,
+    ignore: bool,
+}
+
+/// Pen cursor from the settings; `ASIDE_PEN_CURSOR` = system | pen | none overrides (dev).
+fn pen_cursor(opts: &InputOptions) -> PenCursor {
+    match std::env::var("ASIDE_PEN_CURSOR") {
+        Ok(v) => PenCursor::parse(&v),
+        Err(_) => match opts.pen_cursor {
+            PenCursorSetting::System => PenCursor::System,
+            PenCursorSetting::WindowsPen => PenCursor::WindowsPen,
+            PenCursorSetting::Hidden => PenCursor::Hidden,
+        },
+    }
+}
+
+/// Trackpad speed from the settings; `ASIDE_MOUSE_SCALE` overrides (dev).
+fn rel_scale(opts: &InputOptions) -> f32 {
+    std::env::var("ASIDE_MOUSE_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(opts.trackpad_speed)
 }
 
 fn run(rx: mpsc::Receiver<Msg>, opts: InputOptions) {
@@ -67,20 +87,13 @@ fn run(rx: mpsc::Receiver<Msg>, opts: InputOptions) {
         last_pointer: Instant::now(),
         last_touch: Instant::now(),
         last_pen: Instant::now(),
-        // Dev overrides: ASIDE_MOUSE_SCALE, ASIDE_PEN_CURSOR = system | pen | none.
-        rel_scale: std::env::var("ASIDE_MOUSE_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(opts.trackpad_speed),
+        rel_scale: rel_scale(&opts),
         rel_acc: (0.0, 0.0),
-        pen_cursor: match std::env::var("ASIDE_PEN_CURSOR") {
-            Ok(v) => PenCursor::parse(&v),
-            Err(_) => match opts.pen_cursor {
-                PenCursorSetting::System => PenCursor::System,
-                PenCursorSetting::WindowsPen => PenCursor::WindowsPen,
-                PenCursorSetting::Hidden => PenCursor::Hidden,
-            },
-        },
+        pen_cursor: pen_cursor(&opts),
+        ignore: opts.ignores_input(),
     };
-    if opts.view_only {
-        tracing::info!("view-only device: input is ignored");
+    if s.ignore {
+        tracing::info!("input is ignored (view only {}, blocked on the PC {})", opts.view_only, opts.block_input);
     }
     tracing::info!("pen cursor: {:?}", s.pen_cursor);
     if s.rel_scale != 1.0 {
@@ -88,7 +101,8 @@ fn run(rx: mpsc::Receiver<Msg>, opts: InputOptions) {
     }
     loop {
         match rx.recv_timeout(Duration::from_millis(10)) {
-            Ok(Msg::Packet(_)) if opts.view_only => {}
+            Ok(Msg::Packet(_)) if s.ignore => {}
+            Ok(Msg::Options(o)) => s.set_options(o),
             Ok(Msg::Packet(p)) => match parse(&p) {
                 Some(ev) => s.handle(ev),
                 None => tracing::debug!("dropped malformed input packet ({} bytes)", p.len()),
@@ -143,6 +157,32 @@ fn run(rx: mpsc::Receiver<Msg>, opts: InputOptions) {
 }
 
 impl State {
+    fn set_options(&mut self, o: InputOptions) {
+        let ignore = o.ignores_input();
+        if ignore && !self.ignore {
+            // Let go of whatever the device was holding.
+            self.reset();
+        }
+        if ignore != self.ignore {
+            tracing::info!("input is {} (view only {}, blocked on the PC {})", if ignore { "ignored" } else { "accepted" }, o.view_only, o.block_input);
+        }
+        self.ignore = ignore;
+        let scale = rel_scale(&o);
+        if scale != self.rel_scale {
+            tracing::info!("relative mouse speed x{scale}");
+            self.rel_scale = scale;
+        }
+        let cursor = pen_cursor(&o);
+        if cursor != self.pen_cursor {
+            tracing::info!("pen cursor: {cursor:?}");
+            self.pen_cursor = cursor;
+            // The pen device is created with its cursor mode; make a new one on next use.
+            if let Some(mut p) = self.pen.take() {
+                p.leave();
+            }
+        }
+    }
+
     fn reset(&mut self) {
         for vk in self.held_keys.drain() {
             inj::key(vk, false, false);

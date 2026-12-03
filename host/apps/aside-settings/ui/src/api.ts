@@ -16,7 +16,7 @@ export interface Device {
   id: string
   name: string
   trusted: boolean
-  viewOnly: boolean
+  blockInput: boolean
   pairedAt: number | null
   connected: boolean
 }
@@ -28,14 +28,18 @@ export interface State {
   languages: { tag: string; name: string }[]
   recallHotkeyOk: boolean
   version: string
+  pairing: { qr: string; code: string; expiresAt: number; codeUsable: boolean } | null
+  lastPaired: { name: string; at: number } | null
 }
 
 export type Request =
   | { op: 'getState' }
   | { op: 'setSettings'; settings: Settings }
   | { op: 'setTrusted'; id: string; trusted: boolean }
-  | { op: 'setViewOnly'; id: string; viewOnly: boolean }
+  | { op: 'setBlockInput'; id: string; blockInput: boolean }
   | { op: 'unpair'; id: string }
+  | { op: 'startPairing' }
+  | { op: 'stopPairing' }
 
 interface Response { ok: boolean; error?: string; state?: State }
 

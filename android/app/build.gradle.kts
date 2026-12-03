@@ -48,6 +48,11 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.core:core-ktx:1.19.1")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.1")
+    // QR pairing: CameraX + ZXing (no Google Play services needed)
+    implementation("androidx.camera:camera-camera2:1.7.0")
+    implementation("androidx.camera:camera-lifecycle:1.7.0")
+    implementation("androidx.camera:camera-view:1.7.0")
+    implementation("com.google.zxing:core:3.5.4")
 }
 
 // Rust core (host/crates/aside-client) -> src/main/jniLibs/arm64-v8a/libaside_client.so

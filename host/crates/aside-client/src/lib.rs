@@ -6,6 +6,8 @@
 //! and the UI only needs to refresh about once a second.
 
 pub mod hosts;
+pub mod pair;
+pub mod paired;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -21,6 +23,7 @@ pub struct Core {
     pub identity: ClientIdentity,
     pub hello: HelloInfo,
     pub hosts: hosts::Hosts,
+    pub paired: paired::PairedStore,
 }
 
 static CORE: OnceLock<Core> = OnceLock::new();
@@ -33,7 +36,8 @@ pub fn init(data_dir: PathBuf, hello: HelloInfo) -> anyhow::Result<&'static Core
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("aside-rt").enable_all().build()?;
     let identity = ClientIdentity::load_or_create(&data_dir)?;
     log::info!("client certificate {}", &aside_proto::v1::fingerprint(&identity.cert_der)[..16]);
-    let _ = CORE.set(Core { runtime, identity, hello, hosts: hosts::Hosts::default() });
+    let paired = paired::PairedStore::load(data_dir.join("paired-hosts.json"));
+    let _ = CORE.set(Core { runtime, identity, hello, hosts: hosts::Hosts::default(), paired });
     Ok(CORE.get().unwrap())
 }
 
@@ -88,10 +92,49 @@ mod jni_api {
         }
     }
 
+    /// Pull-to-refresh: re-checks every host now. Blocking (call off the UI thread).
+    #[no_mangle]
+    pub extern "system" fn Java_dev_aside_client_Native_refresh(_env: JNIEnv, _class: JClass) {
+        if let Some(c) = super::core() {
+            super::hosts::refresh_now(c);
+        }
+    }
+
     /// JSON array of hosts (see hosts::HostView).
     #[no_mangle]
     pub extern "system" fn Java_dev_aside_client_Native_hosts(mut env: JNIEnv, _class: JClass) -> jstring {
-        let json = super::core().map(|c| c.hosts.json()).unwrap_or_else(|| "[]".into());
+        let json = super::core().map(|c| c.hosts.json(&c.paired)).unwrap_or_else(|| "[]".into());
         jstr(&mut env, &json)
+    }
+
+    /// Blocking (call off the UI thread). Returns pair::PairResult as JSON.
+    #[no_mangle]
+    pub extern "system" fn Java_dev_aside_client_Native_pairQr(mut env: JNIEnv, _class: JClass, uri: JString) -> jstring {
+        let uri = string(&mut env, &uri);
+        let json = match super::core() {
+            Some(c) => super::pair::pair_with_qr(c, &uri).json(),
+            None => r#"{"ok":false,"error":"failed"}"#.into(),
+        };
+        jstr(&mut env, &json)
+    }
+
+    /// Blocking (call off the UI thread). Returns pair::PairResult as JSON.
+    #[no_mangle]
+    pub extern "system" fn Java_dev_aside_client_Native_pairCode(mut env: JNIEnv, _class: JClass, host_id: JString, code: JString) -> jstring {
+        let (id, code) = (string(&mut env, &host_id), string(&mut env, &code));
+        let json = match super::core() {
+            Some(c) => super::pair::pair_with_code(c, &id, &code).json(),
+            None => r#"{"ok":false,"error":"failed"}"#.into(),
+        };
+        jstr(&mut env, &json)
+    }
+
+    /// Forgets a paired host on this tablet.
+    #[no_mangle]
+    pub extern "system" fn Java_dev_aside_client_Native_forget(mut env: JNIEnv, _class: JClass, host_id: JString) {
+        let id = string(&mut env, &host_id);
+        if let Some(c) = super::core() {
+            c.paired.remove(&id);
+        }
     }
 }

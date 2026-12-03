@@ -24,6 +24,40 @@
     <string name="cd_expand">展开</string>
     <string name="cd_collapse">收起</string>
 
+    <string name="pair_title">添加电脑</string>
+    <string name="pair_scan_hint">在电脑上打开 Aside →「添加设备」，然后用相机对准二维码。</string>
+    <string name="pair_use_code">改用配对码</string>
+    <string name="pair_camera_needed">需要相机权限才能扫描二维码。</string>
+    <string name="pair_camera_allow">允许使用相机</string>
+    <string name="pair_working">正在配对…</string>
+    <string name="pair_done">已和 %1$s 配对</string>
+    <string name="pair_code_title">与 %1$s 配对</string>
+    <string name="pair_code_hint">输入电脑上显示的 6 位配对码（Aside →「添加设备」）。</string>
+    <string name="pair_code_label">配对码</string>
+    <string name="pair_submit">配对</string>
+    <string name="pair_cancel">取消</string>
+    <string name="pair_err_badCode">配对码不对，还可以再试 %1$d 次。</string>
+    <string name="pair_err_badCode_none">错误次数太多，请在电脑上重新生成配对码。</string>
+    <string name="pair_err_closed">电脑上没有打开配对。请先在电脑上打开 Aside →「添加设备」。</string>
+    <string name="pair_err_badSecret">这个二维码已失效，请扫描电脑上当前显示的二维码。</string>
+    <string name="pair_err_invalidQr">这不是 Aside 的配对二维码。</string>
+    <string name="pair_err_unreachable">连不上电脑。请确认平板和电脑在同一个网络里。</string>
+    <string name="pair_err_hostNotVerified">无法验证这台电脑的身份，请不要在当前网络下配对。</string>
+    <string name="pair_err_failed">配对失败。</string>
+    <string name="pair_pick_title">选择要配对的电脑</string>
+    <string name="pair_pick_none">这个网络里没有找到未配对的电脑。</string>
+    <string name="computers_cert_changed">安全证书已变化，请重新配对</string>
+    <string name="computers_unpaired_by_host">电脑端已取消配对，请重新配对</string>
+    <string name="computers_offline_state">离线</string>
+    <string name="computers_forget">移除</string>
+    <string name="computers_forget_confirm">要在这台平板上移除 %1$s 吗？以后可以重新配对。</string>
+    <string name="computers_connect_soon">串流功能在下一个版本加入。</string>
+
+    <string name="host_view_only">仅观看</string>
+    <string name="host_view_only_hint">只显示画面，不向电脑发送触控、笔和键盘输入。</string>
+    <string name="host_view_only_locked">电脑端已禁用这台平板的输入（Aside 设置 → 设备）。</string>
+    <string name="host_done">完成</string>
+
     <string name="settings_title">设置</string>
     <string name="settings_about">关于</string>
     <string name="settings_app_version">App 版本</string>

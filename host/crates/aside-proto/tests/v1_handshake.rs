@@ -1,18 +1,22 @@
 //! Aside protocol v1 over loopback: host control server + client, no network or tablet needed.
 
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 
 use aside_proto::identity::{pem_to_der, Identity};
-use aside_proto::v1::client::{connect, probe, HelloInfo};
+use aside_proto::v1::client::{connect, pair_code, pair_qr, probe, HelloInfo, PairError};
 use aside_proto::v1::frame::{read_msg, write_msg};
 use aside_proto::v1::identity::ClientIdentity;
 use aside_proto::v1::msg::{ErrorCode, Msg};
+use aside_proto::v1::pairing::{PairingWindow, MAX_CODE_ATTEMPTS};
 use aside_proto::v1::server::{serve, HostInfo};
 use aside_proto::v1::{fingerprint, tls};
 use rsa::pkcs8::EncodePrivateKey;
 
 struct TestHost {
-    paired_cert: std::sync::Mutex<Option<Vec<u8>>>,
+    fp: String,
+    paired_cert: Mutex<Option<Vec<u8>>>,
+    window: Mutex<Option<PairingWindow>>,
 }
 
 impl HostInfo for TestHost {
@@ -29,6 +33,16 @@ impl HostInfo for TestHost {
         let paired = self.paired_cert.lock().unwrap().as_deref() == Some(cert_der);
         (paired, paired)
     }
+    fn fingerprint(&self) -> String {
+        self.fp.clone()
+    }
+    fn pairing(&self) -> &Mutex<Option<PairingWindow>> {
+        &self.window
+    }
+    fn add_paired(&self, cert_der: &[u8], _id: &str, _name: &str, _peer: SocketAddr) -> anyhow::Result<bool> {
+        *self.paired_cert.lock().unwrap() = Some(cert_der.to_vec());
+        Ok(true)
+    }
 }
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -37,7 +51,7 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
     d
 }
 
-async fn start_host() -> (std::net::SocketAddr, String, Arc<TestHost>) {
+async fn start_host() -> (SocketAddr, String, Arc<TestHost>) {
     let id = Identity::load_or_create(&temp_dir("host")).unwrap();
     let key = id.key.to_pkcs8_der().unwrap().as_bytes().to_vec();
     let cert = pem_to_der(&id.cert_pem).unwrap();
@@ -45,7 +59,7 @@ async fn start_host() -> (std::net::SocketAddr, String, Arc<TestHost>) {
     let cfg = tls::server_config(cert, key).unwrap();
     let listener = aside_proto::v1::server::bind([127, 0, 0, 1].into(), 0).await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let info = Arc::new(TestHost { paired_cert: Default::default() });
+    let info = Arc::new(TestHost { fp: fp.clone(), paired_cert: Default::default(), window: Default::default() });
     tokio::spawn(serve(listener, cfg, info.clone()));
     (addr, fp, info)
 }
@@ -88,4 +102,51 @@ async fn handshake_pinning_and_version() {
     // 5. The connection stays usable after welcome (pairing/session will follow on it).
     let (_stream, w) = connect(addr, &fp, &client, &hello()).await.unwrap();
     assert!(w.trusted);
+}
+
+#[tokio::test]
+async fn pairing_qr_and_code() {
+    let (addr, fp, host) = start_host().await;
+    let client = ClientIdentity::load_or_create(&temp_dir("client")).unwrap();
+    let cfp = fingerprint(&client.cert_der);
+
+    // No window open: refused.
+    let (mut s, _) = connect(addr, &fp, &client, &hello()).await.unwrap();
+    assert!(matches!(pair_code(&mut s, "123456", &cfp, &fp).await, Err(PairError::Closed)));
+
+    // QR: works once, then the window is gone.
+    let win = PairingWindow::new();
+    let secret = win.secret;
+    *host.window.lock().unwrap() = Some(win);
+    let (mut s, _) = connect(addr, &fp, &client, &hello()).await.unwrap();
+    assert!(matches!(pair_qr(&mut s, &[0u8; 16], &cfp, &fp).await, Err(PairError::BadSecret)), "wrong secret");
+    let (mut s, _) = connect(addr, &fp, &client, &hello()).await.unwrap();
+    assert!(pair_qr(&mut s, &secret, &cfp, &fp).await.unwrap());
+    assert!(probe(addr, &fp, &client, &hello()).await.unwrap().paired);
+    let (mut s, _) = connect(addr, &fp, &client, &hello()).await.unwrap();
+    assert!(matches!(pair_qr(&mut s, &secret, &cfp, &fp).await, Err(PairError::Closed)), "one-time");
+
+    // Code: a wrong guess costs an attempt; the right one pairs.
+    *host.paired_cert.lock().unwrap() = None;
+    let win = PairingWindow::new();
+    let code = win.code.clone();
+    let wrong = if code == "000000" { "000001" } else { "000000" };
+    *host.window.lock().unwrap() = Some(win);
+    let (mut s, _) = connect(addr, &fp, &client, &hello()).await.unwrap();
+    assert!(matches!(pair_code(&mut s, wrong, &cfp, &fp).await, Err(PairError::BadCode(n)) if n == MAX_CODE_ATTEMPTS - 1));
+    let (mut s, _) = connect(addr, &fp, &client, &hello()).await.unwrap();
+    assert!(pair_code(&mut s, &code, &cfp, &fp).await.unwrap());
+    assert!(probe(addr, &fp, &client, &hello()).await.unwrap().paired);
+
+    // Code: void after too many wrong guesses, even the right code is then refused.
+    let win = PairingWindow::new();
+    let code = win.code.clone();
+    let wrong = if code == "000000" { "000001" } else { "000000" };
+    *host.window.lock().unwrap() = Some(win);
+    for _ in 0..MAX_CODE_ATTEMPTS {
+        let (mut s, _) = connect(addr, &fp, &client, &hello()).await.unwrap();
+        assert!(matches!(pair_code(&mut s, wrong, &cfp, &fp).await, Err(PairError::BadCode(_))));
+    }
+    let (mut s, _) = connect(addr, &fp, &client, &hello()).await.unwrap();
+    assert!(matches!(pair_code(&mut s, &code, &cfp, &fp).await, Err(PairError::Closed)));
 }

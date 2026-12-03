@@ -7,7 +7,8 @@
 //! solid fill elsewhere. Needs Windows 10 1903+; everything here must run on the window's thread.
 //! Approach from the note "Windows 窗口毛玻璃：用系统合成器画亚克力" (kept in .local/notes).
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
+use std::mem::ManuallyDrop;
 
 use windows::core::Interface;
 use windows::System::DispatcherQueueController;
@@ -24,27 +25,34 @@ use windows_numerics::Vector2;
 struct Glass {
     hwnd: isize,
     // All of these must stay alive, or the visual tree disappears.
-    _queue: Option<DispatcherQueueController>,
     _compositor: Compositor,
     _target: DesktopWindowTarget,
     _root: ContainerVisual,
     tint: CompositionColorBrush,
 }
 
+// Neither is ever dropped: thread-local destructors run at process exit, after the window's
+// message loop is gone, and releasing a DispatcherQueueController (or composition objects tied to
+// it) then makes CoreMessaging fail-fast ("Aside Settings has stopped working" on close).
+// The system reclaims them with the process.
 thread_local! {
-    static GLASS: RefCell<Option<Glass>> = const { RefCell::new(None) };
+    static GLASS: ManuallyDrop<RefCell<Option<Glass>>> = const { ManuallyDrop::new(RefCell::new(None)) };
+    static QUEUE: ManuallyDrop<OnceCell<Option<DispatcherQueueController>>> = const { ManuallyDrop::new(OnceCell::new()) };
 }
 
 fn create(hwnd: isize, rgba: [u8; 4]) -> windows::core::Result<Glass> {
-    // The compositor needs a dispatcher queue on this thread (fails harmlessly if one exists).
-    let queue = unsafe {
-        CreateDispatcherQueueController(DispatcherQueueOptions {
-            dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
-            threadType: DQTYPE_THREAD_CURRENT,
-            apartmentType: DQTAT_COM_NONE,
-        })
-    }
-    .ok();
+    // The compositor needs a dispatcher queue on this thread: made once, kept for the thread's
+    // life (fails harmlessly if the thread already has one).
+    QUEUE.with(|q| {
+        q.get_or_init(|| unsafe {
+            CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_NONE,
+            })
+            .ok()
+        });
+    });
     let compositor = Compositor::new()?;
     let interop: ICompositorDesktopInterop = compositor.cast()?;
     // false = not topmost: drawn below the window's own content (the WebView).
@@ -67,7 +75,7 @@ fn create(hwnd: isize, rgba: [u8; 4]) -> windows::core::Result<Glass> {
     // Without this the backdrop brush renders transparent / black.
     let on = BOOL(1);
     unsafe { DwmSetWindowAttribute(HWND(hwnd as _), DWMWA_USE_HOSTBACKDROPBRUSH, (&on as *const BOOL).cast(), std::mem::size_of::<BOOL>() as u32)? };
-    Ok(Glass { hwnd, _queue: queue, _compositor: compositor, _target: target, _root: root, tint })
+    Ok(Glass { hwnd, _compositor: compositor, _target: target, _root: root, tint })
 }
 
 fn color([r, g, b, a]: [u8; 4]) -> Color {

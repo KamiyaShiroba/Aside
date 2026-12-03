@@ -24,9 +24,35 @@ data class DiscoveredHost(
     val status: String,
     val paired: Boolean,
     val trusted: Boolean,
+    /** The PC blocks input from this tablet ("Block input"); view-only is locked on. */
+    val inputBlocked: Boolean,
     val proto: Int,
     val error: String?,
+    val online: Boolean,
+    val known: Boolean,
 )
+
+/** Per-PC choices made on this tablet. */
+object HostPrefs {
+    private fun prefs(context: Context) = context.getSharedPreferences("hosts", Context.MODE_PRIVATE)
+
+    /** Only watch this PC: touch, pen and keyboard are not sent. */
+    fun viewOnly(context: Context, id: String) = prefs(context).getBoolean("viewOnly:$id", false)
+    fun setViewOnly(context: Context, id: String, on: Boolean) = prefs(context).edit().putBoolean("viewOnly:$id", on).apply()
+}
+
+/** Result of a pairing attempt (aside-client pair::PairResult). */
+data class PairResult(val ok: Boolean, val name: String?, val error: String?, val left: Int?)
+
+fun parsePairResult(json: String): PairResult = runCatching {
+    val o = org.json.JSONObject(json)
+    PairResult(
+        ok = o.optBoolean("ok"),
+        name = if (o.isNull("name")) null else o.optString("name"),
+        error = if (o.isNull("error")) null else o.optString("error"),
+        left = if (o.isNull("left")) null else o.optInt("left"),
+    )
+}.getOrElse { PairResult(false, null, "failed", null) }
 
 private fun parseHosts(json: String): List<DiscoveredHost> {
     val a = JSONArray(json)
@@ -40,8 +66,11 @@ private fun parseHosts(json: String): List<DiscoveredHost> {
             status = o.optString("status"),
             paired = o.optBoolean("paired"),
             trusted = o.optBoolean("trusted"),
+            inputBlocked = o.optBoolean("inputBlocked"),
             proto = o.optInt("proto"),
             error = if (o.isNull("error")) null else o.optString("error"),
+            online = o.optBoolean("online", true),
+            known = o.optBoolean("known"),
         )
     }
 }

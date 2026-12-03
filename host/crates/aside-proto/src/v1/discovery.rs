@@ -11,8 +11,24 @@ pub type Daemon = ServiceDaemon;
 
 use super::SERVICE_TYPE;
 
-/// Keep the returned daemon alive while the host should be discoverable.
-pub fn advertise(name: &str, host_id: &str, fingerprint: &str, port: u16) -> Result<ServiceDaemon> {
+/// An active advertisement. Dropping it sends an mDNS goodbye so clients see the host go away
+/// at once instead of when the record times out.
+pub struct Advertisement {
+    daemon: ServiceDaemon,
+    fullname: String,
+}
+
+impl Drop for Advertisement {
+    fn drop(&mut self) {
+        if let Ok(rx) = self.daemon.unregister(&self.fullname) {
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(800));
+        }
+        let _ = self.daemon.shutdown();
+    }
+}
+
+/// Keep the returned advertisement alive while the host should be discoverable.
+pub fn advertise(name: &str, host_id: &str, fingerprint: &str, port: u16) -> Result<Advertisement> {
     let daemon = ServiceDaemon::new()?;
     let txt: HashMap<String, String> = [("v", super::PROTO.to_string()), ("id", host_id.to_string()), ("name", name.to_string()), ("fp", fingerprint.to_string())]
         .into_iter()
@@ -20,9 +36,10 @@ pub fn advertise(name: &str, host_id: &str, fingerprint: &str, port: u16) -> Res
         .collect();
     let host = format!("{}.local.", name.replace(' ', "-"));
     let info = ServiceInfo::new(SERVICE_TYPE, name, &host, "", port, Some(txt))?.enable_addr_auto();
+    let fullname = info.get_fullname().to_string();
     daemon.register(info)?;
     tracing::info!("mDNS: advertising {name} as {SERVICE_TYPE} on port {port}");
-    Ok(daemon)
+    Ok(Advertisement { daemon, fullname })
 }
 
 /// A host seen on the network (unauthenticated until the TLS fingerprint check).

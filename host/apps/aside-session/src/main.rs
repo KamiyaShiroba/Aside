@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use aside_proto::ipc::{SessionEvent, SessionStart};
+use aside_proto::ipc::{SessionCmd, SessionEvent, SessionStart};
 use aside_proto::rtsp::{serve_pings, StreamState, CONTROL_PORT, VIDEO_PORT};
 use tokio::net::UdpSocket;
 
@@ -43,11 +43,18 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let reason = rt.block_on(async move {
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        // Anything after the first line is ignored; EOF (daemon closed our stdin) = shut down.
+        // Further lines are `SessionCmd`s; EOF (daemon closed our stdin) = shut down.
+        let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
         std::thread::spawn(move || {
-            let mut sink = String::new();
-            while std::io::stdin().lock().read_line(&mut sink).map(|n| n > 0).unwrap_or(false) {
-                sink.clear();
+            let mut line = String::new();
+            while std::io::stdin().lock().read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+                match serde_json::from_str::<SessionCmd>(line.trim()) {
+                    Ok(SessionCmd::Input(o)) => {
+                        let _ = input_tx.send(o);
+                    }
+                    Err(e) => tracing::warn!("ignoring daemon command: {e}"),
+                }
+                line.clear();
             }
             let _ = shutdown_tx.send(true);
         });
@@ -59,7 +66,7 @@ fn main() -> Result<()> {
 
         let video_sock = Arc::new(UdpSocket::bind(SocketAddr::new(start.bind, VIDEO_PORT)).await?);
         tokio::spawn(serve_pings(video_sock.clone(), launch.clone(), state.clone(), true));
-        stream::run(launch, state, video_sock, SocketAddr::new(start.bind, CONTROL_PORT), shutdown_rx, start.input.clone(), emit).await
+        stream::run(launch, state, video_sock, SocketAddr::new(start.bind, CONTROL_PORT), shutdown_rx, start.input.clone(), input_rx, emit).await
     });
     let reason = match reason {
         Ok(r) => r,

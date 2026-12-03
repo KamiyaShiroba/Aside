@@ -22,9 +22,10 @@ pub struct PairedClient {
     /// (PIN / QR), so new pairings are trusted; the user can revoke it later.
     #[serde(default = "default_true")]
     pub trusted: bool,
-    /// Show the screen only; input from this device is ignored.
-    #[serde(default)]
-    pub view_only: bool,
+    /// Set on the PC: input from this device is ignored, whatever the device asks for.
+    /// (Was `view_only` before the tablet got its own view-only switch.)
+    #[serde(default, alias = "view_only")]
+    pub block_input: bool,
 }
 
 impl PairedClient {
@@ -92,10 +93,10 @@ impl ClientStore {
         Ok(true)
     }
 
-    pub fn set_view_only(&self, cert_der_hex: &str, view_only: bool) -> Result<bool> {
+    pub fn set_block_input(&self, cert_der_hex: &str, block_input: bool) -> Result<bool> {
         let mut v = self.clients.lock().unwrap();
         let Some(c) = v.iter_mut().find(|c| c.cert_der_hex == cert_der_hex) else { return Ok(false) };
-        c.view_only = view_only;
+        c.block_input = block_input;
         self.save(&v)?;
         Ok(true)
     }

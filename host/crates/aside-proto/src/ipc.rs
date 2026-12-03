@@ -22,15 +22,34 @@ pub struct SessionStart {
 /// Per-connection input behaviour, from the settings and the device entry.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InputOptions {
-    /// Ignore all input from the device.
+    /// The device asked to only watch (its own switch; Aside clients only).
+    #[serde(default)]
     pub view_only: bool,
+    /// Input from the device is blocked on the PC; overrides the device's choice.
+    #[serde(default)]
+    pub block_input: bool,
     pub trackpad_speed: f32,
     pub pen_cursor: crate::settings::PenCursorSetting,
 }
 
+impl InputOptions {
+    /// Input is dropped.
+    pub fn ignores_input(&self) -> bool {
+        self.view_only || self.block_input
+    }
+}
+
+/// Lines the daemon sends a running session after `SessionStart` (stdin, JSON lines).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum SessionCmd {
+    /// New input options; apply now.
+    Input(InputOptions),
+}
+
 impl Default for InputOptions {
     fn default() -> Self {
-        Self { view_only: false, trackpad_speed: 1.0, pen_cursor: Default::default() }
+        Self { view_only: false, block_input: false, trackpad_speed: 1.0, pen_cursor: Default::default() }
     }
 }
 

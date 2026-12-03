@@ -34,10 +34,16 @@ pub struct HostView {
     pub status: Status,
     pub paired: bool,
     pub trusted: bool,
+    /// The PC blocks input from this tablet (its "View only" switch is locked on).
+    pub input_blocked: bool,
     pub host_version: String,
     /// Protocol major advertised by the host (UI says "update" when it differs).
     pub proto: u32,
     pub error: Option<String>,
+    /// Seen on the network now (offline entries come from the paired list).
+    pub online: bool,
+    /// Paired from this tablet's point of view (stored fingerprint).
+    pub known: bool,
 }
 
 #[derive(Default)]
@@ -51,8 +57,17 @@ struct Inner {
     hosts: BTreeMap<String, HostView>,
     /// Addresses already probed per host.
     tried: BTreeMap<String, std::collections::HashSet<std::net::IpAddr>>,
+    /// Consecutive failed re-probes per host.
+    misses: BTreeMap<String, u32>,
     browser: Option<mdns_sd_handle::Browser>,
+    /// Bumped on every start/stop so an old refresh loop knows to exit.
+    generation: u64,
 }
+
+/// How often hosts in the list are re-checked (pairing revoked, PC gone, PC back).
+const REFRESH: std::time::Duration = std::time::Duration::from_secs(4);
+/// Failed re-checks in a row before a host counts as offline.
+const OFFLINE_AFTER: u32 = 2;
 
 /// Keeps the browsing daemon alive; dropping it stops discovery.
 mod mdns_sd_handle {
@@ -73,7 +88,10 @@ impl Hosts {
             }
         };
         inner.browser = Some(mdns_sd_handle::Browser(daemon));
+        inner.generation += 1;
+        let generation = inner.generation;
         log::info!("discovery started");
+        core.runtime.spawn(refresh_loop(core, generation));
         std::thread::Builder::new()
             .name("aside-hosts".into())
             .spawn(move || {
@@ -85,6 +103,7 @@ impl Hosts {
                             let mut inner = core.hosts.inner.lock().unwrap();
                             inner.hosts.remove(&key);
                             inner.tried.remove(&key);
+                            inner.misses.remove(&key);
                         }
                     }
                 }
@@ -101,12 +120,64 @@ impl Hosts {
         }
         inner.hosts.clear();
         inner.tried.clear();
+        inner.misses.clear();
+        inner.generation += 1;
     }
 
-    pub fn json(&self) -> String {
+    /// Online hosts, then paired hosts that are not on the network right now.
+    pub fn json(&self, paired: &crate::paired::PairedStore) -> String {
         let inner = self.inner.lock().unwrap();
-        let list: Vec<&HostView> = inner.hosts.values().collect();
+        // Unpaired hosts that stopped answering just disappear; paired ones show as offline.
+        let mut list: Vec<HostView> = Vec::new();
+        for h in inner.hosts.values().filter(|h| h.online || h.known) {
+            // Same PC under two keys (shouldn't happen, but never show it twice): keep the online one.
+            match list.iter_mut().find(|x| x.id == h.id) {
+                Some(x) if !x.online && h.online => *x = h.clone(),
+                Some(_) => {}
+                None => list.push(h.clone()),
+            }
+        }
+        for p in paired.list() {
+            if list.iter().any(|h| h.id == p.id) {
+                continue;
+            }
+            list.push(HostView {
+                id: p.id,
+                name: p.name,
+                addr: p.addrs.first().cloned().unwrap_or_default(),
+                port: p.port,
+                fingerprint: p.fingerprint,
+                status: Status::Failed,
+                paired: true,
+                trusted: p.trusted,
+                input_blocked: false,
+                host_version: String::new(),
+                proto: aside_proto::v1::PROTO,
+                error: None,
+                online: false,
+                known: true,
+            });
+        }
         serde_json::to_string(&list).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// The online host with this id: (address, port, advertised fingerprint).
+    pub fn online(&self, id: &str) -> Option<(SocketAddr, String, String)> {
+        let inner = self.inner.lock().unwrap();
+        let h = inner.hosts.values().find(|h| h.id == id)?;
+        Some((SocketAddr::new(h.addr.parse().ok()?, h.port), h.fingerprint.clone(), h.name.clone()))
+    }
+
+    /// After pairing: show the host as paired without waiting for a new probe.
+    pub fn mark_paired(&self, id: &str, trusted: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        for h in inner.hosts.values_mut().filter(|h| h.id == id) {
+            h.paired = true;
+            h.known = true;
+            h.trusted = trusted;
+            h.status = Status::Ready;
+            h.error = None;
+        }
     }
 
     fn found(&self, core: &'static Core, f: Found) {
@@ -120,14 +191,22 @@ impl Hosts {
             status: Status::Probing,
             paired: false,
             trusted: false,
+            input_blocked: false,
             host_version: String::new(),
             proto: f.proto,
             error: None,
+            online: true,
+            known: core.paired.get(&f.id).is_some(),
         };
+        // Paired hosts must present the certificate recorded at pairing, whatever mDNS says.
+        let pinned = core.paired.get(&f.id).map(|p| p.fingerprint);
         // Addresses this announcement adds; only those get probed (a host is often announced first
         // with IPv6 only and moments later with its IPv4 address).
         let new_addrs: Vec<std::net::IpAddr> = {
             let mut inner = self.inner.lock().unwrap();
+            // One entry per host: drop any other key for the same PC (an entry made from the saved
+            // address by pull-to-refresh, or an older mDNS instance name).
+            inner.hosts.retain(|k, h| *k == f.key || h.id != f.id);
             inner.tried.entry(f.key.clone()).or_default();
             let same_host = inner.hosts.get(&f.key).is_some_and(|old| old.fingerprint == f.fingerprint && old.port == f.port);
             let seen = inner.tried.get_mut(&f.key).unwrap();
@@ -145,6 +224,16 @@ impl Hosts {
             }
             fresh
         };
+        if let Some(fp) = &pinned {
+            if *fp != f.fingerprint {
+                log::warn!("{}: advertised certificate differs from the one paired with", f.name);
+                self.update(&f.key, |h| {
+                    h.status = Status::Failed;
+                    h.error = Some("certificateChanged".into());
+                });
+                return;
+            }
+        }
         if f.proto != aside_proto::v1::PROTO {
             self.update(&f.key, |h| {
                 h.status = Status::Failed;
@@ -167,14 +256,19 @@ impl Hosts {
                 match probe(SocketAddr::new(*ip, f.port), &f.fingerprint, &core.identity, &core.hello).await {
                     Ok(w) => {
                         log::info!("{}: paired {} trusted {} (host {})", w.host_name, w.paired, w.trusted, w.host_version);
+                        if pinned.is_some() {
+                            core.paired.seen(&w.host_id, &w.host_name, &ip.to_string(), f.port);
+                        }
                         core.hosts.update(&f.key, |h| {
                             h.status = Status::Ready;
                             h.addr = ip.to_string();
                             h.name = w.host_name.clone();
                             h.paired = w.paired;
                             h.trusted = w.trusted;
+                            h.input_blocked = w.input_blocked;
                             h.host_version = w.host_version.clone();
-                            h.error = None;
+                            // Known here but not on the PC any more: unpaired over there.
+                            h.error = if h.known && !w.paired { Some("unpairedByHost".into()) } else { None };
                         });
                         return;
                     }
@@ -200,4 +294,123 @@ impl Hosts {
             f(h);
         }
     }
+}
+
+/// Re-probes every listed host so the list follows reality: pairing revoked on the PC, PC quit
+/// (also covered by the mDNS goodbye), PC back. Runs until discovery stops.
+async fn refresh_loop(core: &'static Core, generation: u64) {
+    loop {
+        tokio::time::sleep(REFRESH).await;
+        if !refresh_once(core, generation, false).await {
+            return;
+        }
+    }
+}
+
+/// Pull-to-refresh: re-checks every host now, including paired PCs not seen on the network
+/// (at their last known address). Blocking; call off the UI thread.
+pub fn refresh_now(core: &'static Core) {
+    let generation = core.hosts.inner.lock().unwrap().generation;
+    core.runtime.block_on(refresh_once(core, generation, true));
+}
+
+/// One pass over the hosts. Returns false once discovery has stopped or restarted.
+async fn refresh_once(core: &'static Core, generation: u64, offline_too: bool) -> bool {
+    let targets: Vec<(String, SocketAddr, String, String)> = {
+        let inner = core.hosts.inner.lock().unwrap();
+        if inner.generation != generation {
+            return false;
+        }
+        let mut t: Vec<_> = inner
+            .hosts
+            .iter()
+            .filter(|(_, h)| h.status != Status::Probing && h.error.as_deref() != Some("certificateChanged") && h.proto == aside_proto::v1::PROTO)
+            .filter_map(|(k, h)| {
+                let addr = SocketAddr::new(h.addr.parse().ok()?, h.port);
+                let fp = core.paired.get(&h.id).map(|p| p.fingerprint).unwrap_or_else(|| h.fingerprint.clone());
+                Some((k.clone(), addr, fp, h.id.clone()))
+            })
+            .collect();
+        if offline_too {
+            // Paired PCs mDNS hasn't found (multicast blocked, USB tethering…): last known address.
+            for p in core.paired.list() {
+                if inner.hosts.values().any(|h| h.id == p.id) {
+                    continue;
+                }
+                if let Some(addr) = p.addrs.iter().find_map(|a| a.parse().ok()) {
+                    t.push((format!("paired:{}", p.id), SocketAddr::new(addr, p.port), p.fingerprint.clone(), p.id.clone()));
+                }
+            }
+        }
+        t
+    };
+    let mut probes = tokio::task::JoinSet::new();
+    for (key, addr, fp, id) in targets {
+        probes.spawn(async move {
+            let r = probe(addr, &fp, &core.identity, &core.hello).await;
+            (key, addr, fp, id, r)
+        });
+    }
+    while let Some(Ok((key, addr, fp, id, r))) = probes.join_next().await {
+        let mut inner = core.hosts.inner.lock().unwrap();
+        if inner.generation != generation {
+            return false;
+        }
+        match r {
+            Ok(w) => {
+                inner.misses.remove(&key);
+                let known = core.paired.get(&id).is_some();
+                if known {
+                    core.paired.seen(&w.host_id, &w.host_name, &addr.ip().to_string(), addr.port());
+                }
+                // A saved-address probe that finished after mDNS found the PC: keep mDNS's entry.
+                if !inner.hosts.contains_key(&key) && inner.hosts.values().any(|h| h.id == id) {
+                    continue;
+                }
+                let h = inner.hosts.entry(key.clone()).or_insert_with(|| HostView {
+                    id: id.clone(),
+                    name: w.host_name.clone(),
+                    addr: addr.ip().to_string(),
+                    port: addr.port(),
+                    fingerprint: fp.clone(),
+                    status: Status::Ready,
+                    paired: false,
+                    trusted: false,
+                    input_blocked: false,
+                    host_version: String::new(),
+                    proto: aside_proto::v1::PROTO,
+                    error: None,
+                    online: false,
+                    known,
+                });
+                if !h.online || h.paired != w.paired {
+                    log::info!("{}: online, paired {}", w.host_name, w.paired);
+                }
+                h.online = true;
+                h.status = Status::Ready;
+                h.name = w.host_name;
+                h.paired = w.paired;
+                h.trusted = w.trusted;
+                h.input_blocked = w.input_blocked;
+                h.host_version = w.host_version;
+                h.known = known;
+                h.error = if known && !w.paired { Some("unpairedByHost".into()) } else { None };
+            }
+            Err(e) => {
+                let n = {
+                    let m = inner.misses.entry(key.clone()).or_default();
+                    *m += 1;
+                    *m
+                };
+                if let Some(h) = inner.hosts.get_mut(&key) {
+                    if n >= OFFLINE_AFTER && h.online {
+                        log::info!("{}: offline ({e:#})", h.name);
+                        h.online = false;
+                        h.status = Status::Failed;
+                    }
+                }
+            }
+        }
+    }
+    true
 }

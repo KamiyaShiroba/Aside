@@ -7,6 +7,6 @@ fn main() -> anyhow::Result<()> {
     let core = aside_client::init(dir, HelloInfo { app: "dev".into(), device_id: "pc-dev".into(), device_name: "PC discover example".into() })?;
     core.hosts.start(core);
     std::thread::sleep(std::time::Duration::from_secs(4));
-    println!("{}", core.hosts.json());
+    println!("{}", core.hosts.json(&core.paired));
     Ok(())
 }

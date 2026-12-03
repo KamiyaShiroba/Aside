@@ -8,7 +8,9 @@ mod backdrop;
 use std::time::Duration;
 
 use aside_proto::daemon_api::PIPE_NAME;
-use tauri::Manager;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use tauri::{Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::ClientOptions;
 
@@ -50,14 +52,26 @@ async fn glass(window: tauri::WebviewWindow, rgba: [u8; 4]) -> bool {
     rx.await.unwrap_or(false)
 }
 
+/// Launched by the tray's "Add a device…" (`--pair`): the UI opens the pairing dialog once.
+static START_PAIRING: AtomicBool = AtomicBool::new(false);
+
+#[tauri::command]
+fn started_for_pairing() -> bool {
+    START_PAIRING.swap(false, Ordering::Relaxed)
+}
+
 fn main() {
+    START_PAIRING.store(std::env::args().any(|a| a == "--pair"), Ordering::Relaxed);
     tauri::Builder::default()
         // A second launch (tray "Settings…" again) just brings the window forward.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.unminimize();
                 let _ = w.show();
                 let _ = w.set_focus();
+            }
+            if args.iter().any(|a| a == "--pair") {
+                let _ = app.emit("open-pairing", ());
             }
         }))
         // The window starts hidden (no white flash); show it once the page has loaded.
@@ -66,7 +80,7 @@ fn main() {
                 let _ = webview.window().show();
             }
         })
-        .invoke_handler(tauri::generate_handler![daemon, glass])
+        .invoke_handler(tauri::generate_handler![daemon, glass, started_for_pairing])
         .run(tauri::generate_context!())
         .expect("running the settings window");
 }

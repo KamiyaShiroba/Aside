@@ -46,12 +46,11 @@ private const val ACCESS_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWOR
 /** Android 17 (API 37) made local-network access a runtime permission. */
 private val needsPermission = Build.VERSION.SDK_INT >= 37
 
-/**
- * Shows [content] once the app may use the local network; asks for the permission first
- * (Android 17+). While it is missing, [denied] is shown with a card explaining it (`gate`).
- */
+class LocalNetworkPermission(val allowed: Boolean, val asked: Boolean, val request: () -> Unit)
+
+/** Local-network permission state; asks once on first use (Android 17+). */
 @Composable
-fun LocalNetworkGate(denied: @Composable (gate: @Composable () -> Unit) -> Unit, content: @Composable () -> Unit) {
+fun rememberLocalNetworkPermission(): LocalNetworkPermission {
     val context = LocalContext.current
     fun granted() = !needsPermission || ContextCompat.checkSelfPermission(context, ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
     var allowed by remember { mutableStateOf(granted()) }
@@ -68,15 +67,12 @@ fun LocalNetworkGate(denied: @Composable (gate: @Composable () -> Unit) -> Unit,
     LaunchedEffect(Unit) {
         if (!allowed) launcher.launch(ACCESS_LOCAL_NETWORK)
     }
-    if (allowed) {
-        content()
-        return
-    }
-    denied { PermissionCard(asked, onAllow = { launcher.launch(ACCESS_LOCAL_NETWORK) }) }
+    return LocalNetworkPermission(allowed, asked) { launcher.launch(ACCESS_LOCAL_NETWORK) }
 }
 
+/** Explains the permission when it is missing. */
 @Composable
-private fun PermissionCard(asked: Boolean, onAllow: () -> Unit) {
+fun LocalNetworkCard(p: LocalNetworkPermission) {
     val context = LocalContext.current
     Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -87,9 +83,9 @@ private fun PermissionCard(asked: Boolean, onAllow: () -> Unit) {
             Text(stringResource(R.string.lan_permission_body), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp)
             Spacer(Modifier.height(18.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Button(onClick = onAllow) { Text(stringResource(R.string.lan_permission_allow)) }
+                Button(onClick = p.request) { Text(stringResource(R.string.lan_permission_allow)) }
                 // After a refusal Android may stop showing the dialog; settings always works.
-                if (asked) {
+                if (p.asked) {
                     OutlinedButton(onClick = {
                         context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)))
                     }) { Text(stringResource(R.string.lan_permission_settings)) }

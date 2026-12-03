@@ -9,7 +9,8 @@ use tokio::net::TcpListener;
 
 use super::frame::{read_msg, write_msg};
 use super::msg::{ErrorCode, Msg};
-use super::PROTO;
+use super::pairing::{confirm, macs_equal, Pake, PairingWindow};
+use super::{fingerprint, PROTO};
 
 /// What the server needs to know about the host and its paired devices.
 pub trait HostInfo: Send + Sync + 'static {
@@ -18,6 +19,16 @@ pub trait HostInfo: Send + Sync + 'static {
     fn version(&self) -> String;
     /// (paired, trusted) for a client certificate (DER).
     fn client_status(&self, cert_der: &[u8]) -> (bool, bool);
+    /// The user blocked input from this client on the PC.
+    fn input_blocked(&self, _cert_der: &[u8]) -> bool {
+        false
+    }
+    /// SHA-256 fingerprint (hex) of the host certificate.
+    fn fingerprint(&self) -> String;
+    /// The open "add device" window, if any (docs/protocol-v1.md §4).
+    fn pairing(&self) -> &std::sync::Mutex<Option<PairingWindow>>;
+    /// Stores a newly paired client; returns whether it is trusted.
+    fn add_paired(&self, cert_der: &[u8], device_id: &str, device_name: &str, peer: SocketAddr) -> Result<bool>;
 }
 
 /// Binds the control port: `preferred`, or any free port if that one is taken.
@@ -66,11 +77,91 @@ async fn handle(acceptor: tokio_rustls::TlsAcceptor, stream: tokio::net::TcpStre
     }
     let (paired, trusted) = info.client_status(&cert);
     tracing::info!("hello from {device_name} ({peer}, app {app}, id {}…): paired {paired}", &device_id.chars().take(8).collect::<String>());
-    let welcome = Msg::Welcome { proto: PROTO, host: info.version(), host_id: info.host_id(), host_name: info.host_name(), paired, trusted, caps: vec![] };
+    let welcome = Msg::Welcome { proto: PROTO, host: info.version(), host_id: info.host_id(), host_name: info.host_name(), paired, trusted, input_blocked: info.input_blocked(&cert), caps: vec![] };
     write_msg(&mut tls, &welcome).await?;
-    // Pairing (M3.2) and sessions (M3.3) continue on this connection; for now wait for close.
+    let client_fp = fingerprint(&cert);
+    let host_fp = info.fingerprint();
+    // Code pairing in progress: (shared key, message A, message B).
+    let mut pake: Option<(Vec<u8>, String, String)> = None;
     while let Some(m) = read_msg(&mut tls).await? {
-        tracing::debug!("{device_name}: unhandled {m:?}");
+        let reply = match m {
+            Msg::PairQr { proof } => {
+                let ok = {
+                    let mut w = info.pairing().lock().unwrap();
+                    match w.as_ref() {
+                        Some(win) if !win.expired() && win.check_qr(&proof, &client_fp, &host_fp) => {
+                            *w = None; // one-time
+                            Some(true)
+                        }
+                        Some(win) if !win.expired() => Some(false),
+                        _ => None,
+                    }
+                };
+                match ok {
+                    Some(true) => paired_reply(&*info, &cert, &device_id, &device_name, peer, None),
+                    Some(false) => Msg::Error { code: ErrorCode::BadSecret, message: "QR code does not match".into() },
+                    None => closed(),
+                }
+            }
+            Msg::PakeStart { msg } => {
+                let code = info.pairing().lock().unwrap().as_ref().filter(|w| w.code_usable()).map(|w| w.code.clone());
+                match code {
+                    Some(code) => {
+                        let mut p = Pake::host(&code);
+                        let b = p.outbound_b64();
+                        match p.finish(&msg) {
+                            Some(key) => {
+                                pake = Some((key, msg, b.clone()));
+                                Msg::PakeReply { msg: b }
+                            }
+                            None => Msg::Error { code: ErrorCode::BadRequest, message: "bad SPAKE2 message".into() },
+                        }
+                    }
+                    None => closed(),
+                }
+            }
+            Msg::PakeConfirm { mac } => match pake.take() {
+                Some((key, a, b)) => {
+                    let c = confirm(&key, &client_fp, &host_fp, &a, &b);
+                    if macs_equal(&c.client, &mac) {
+                        let still_open = info.pairing().lock().unwrap().take().is_some_and(|w| !w.expired());
+                        if still_open {
+                            paired_reply(&*info, &cert, &device_id, &device_name, peer, Some(c.host))
+                        } else {
+                            closed()
+                        }
+                    } else {
+                        let left = info.pairing().lock().unwrap().as_mut().map(|w| w.code_failed()).unwrap_or(0);
+                        tracing::warn!("{device_name} ({peer}) entered a wrong pairing code, {left} attempt(s) left");
+                        Msg::Error { code: ErrorCode::BadCode, message: left.to_string() }
+                    }
+                }
+                None => Msg::Error { code: ErrorCode::BadRequest, message: "pakeConfirm without pakeStart".into() },
+            },
+            other => {
+                tracing::debug!("{device_name}: unhandled {other:?}");
+                continue;
+            }
+        };
+        let done = matches!(reply, Msg::Error { .. });
+        write_msg(&mut tls, &reply).await?;
+        if done {
+            break;
+        }
     }
     Ok(())
+}
+
+fn closed() -> Msg {
+    Msg::Error { code: ErrorCode::PairingClosed, message: "pairing is not open on this PC".into() }
+}
+
+fn paired_reply(info: &dyn HostInfo, cert: &[u8], device_id: &str, device_name: &str, peer: SocketAddr, mac: Option<String>) -> Msg {
+    match info.add_paired(cert, device_id, device_name, peer) {
+        Ok(trusted) => {
+            tracing::info!("paired with {device_name} ({peer}) by {}", if mac.is_some() { "code" } else { "QR" });
+            Msg::Paired { trusted, mac }
+        }
+        Err(e) => Msg::Error { code: ErrorCode::Busy, message: format!("could not save the pairing: {e:#}") },
+    }
 }

@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use aside_proto::clients::ClientStore;
-use aside_proto::ipc::{SessionEvent, SessionStart};
+use aside_proto::ipc::{InputOptions, SessionCmd, SessionEvent, SessionStart};
+use aside_proto::settings::SettingsStore;
 use aside_proto::rtsp::StreamState;
 use aside_proto::session::SharedSession;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -22,6 +23,8 @@ use crate::tray::{Tray, TrayCmd, TrayState};
 
 pub enum ManagerCmd {
     DisconnectAll,
+    /// Settings or a device's "block input" changed: send the running session new options.
+    InputChanged,
     Shutdown,
 }
 
@@ -29,6 +32,38 @@ struct Running {
     child: Child,
     stdin: Option<ChildStdin>,
     device: String,
+    /// Client certificate (DER), to look the device up again when its settings change.
+    cert: Option<Vec<u8>>,
+    input: InputOptions,
+}
+
+/// Input options for a device: global settings + the device's "block input".
+fn input_options(settings: &SettingsStore, clients: &ClientStore, cert: Option<&[u8]>) -> InputOptions {
+    let cfg = settings.get();
+    InputOptions {
+        // Moonlight clients have no view-only switch of their own; Aside clients send it (M3.3).
+        view_only: false,
+        block_input: cert.and_then(|c| clients.is_paired_cert(c)).is_some_and(|c| c.block_input),
+        trackpad_speed: cfg.trackpad_speed,
+        pen_cursor: cfg.pen_cursor,
+    }
+}
+
+/// Sends new input options to a running session (one JSON line on its stdin).
+async fn push_input(r: &mut Running, input: InputOptions) {
+    let Some(stdin) = r.stdin.as_mut() else { return };
+    let mut line = match serde_json::to_string(&SessionCmd::Input(input.clone())) {
+        Ok(l) => l,
+        Err(_) => return,
+    };
+    line.push('\n');
+    match stdin.write_all(line.as_bytes()).await.and(stdin.flush().await) {
+        Ok(()) => {
+            tracing::info!("sent new input options to the session of {}", r.device);
+            r.input = input;
+        }
+        Err(e) => tracing::warn!("could not update the session: {e}"),
+    }
 }
 
 fn session_exe() -> PathBuf {
@@ -38,7 +73,7 @@ fn session_exe() -> PathBuf {
     std::env::current_exe().map(|p| p.with_file_name("aside-session.exe")).unwrap_or_else(|_| "aside-session.exe".into())
 }
 
-async fn spawn(start: &SessionStart, device: String, events: mpsc::UnboundedSender<(String, SessionEvent)>) -> Result<Running> {
+async fn spawn(start: &SessionStart, device: String, cert: Option<Vec<u8>>, events: mpsc::UnboundedSender<(String, SessionEvent)>) -> Result<Running> {
     let exe = session_exe();
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut child = Command::new(&exe)
@@ -78,7 +113,7 @@ async fn spawn(start: &SessionStart, device: String, events: mpsc::UnboundedSend
         }
     });
     tracing::info!("started session process (pid {:?}) for {device}", child.id());
-    Ok(Running { child, stdin: Some(stdin), device })
+    Ok(Running { child, stdin: Some(stdin), device, cert, input: start.input.clone() })
 }
 
 /// Asks the session to end (closes its stdin), waits briefly, then kills it.
@@ -128,6 +163,15 @@ pub async fn run(
                     if let Some(r) = running.take() {
                         tracing::info!("disconnect requested from tray");
                         stop(r).await;
+                    }
+                    continue;
+                }
+                Some(ManagerCmd::InputChanged) => {
+                    if let Some(r) = running.as_mut() {
+                        let input = input_options(&settings, &clients, r.cert.as_deref());
+                        if serde_json::to_string(&input).ok() != serde_json::to_string(&r.input).ok() {
+                            push_input(r, input).await;
+                        }
                     }
                     continue;
                 }
@@ -214,14 +258,10 @@ pub async fn run(
         }
         let paired = launch.client_cert_der.as_deref().and_then(|c| clients.is_paired_cert(c));
         let device = paired.as_ref().map(|c| c.name.clone()).unwrap_or_else(|| launch.client_ip.to_string());
-        let cfg = settings.get();
-        let input = aside_proto::ipc::InputOptions {
-            view_only: paired.as_ref().is_some_and(|c| c.view_only),
-            trackpad_speed: cfg.trackpad_speed,
-            pen_cursor: cfg.pen_cursor,
-        };
+        let cert = launch.client_cert_der.clone();
+        let input = input_options(&settings, &clients, cert.as_deref());
         let start = SessionStart { launch, stream, bind, input };
-        match spawn(&start, device, ev_tx.clone()).await {
+        match spawn(&start, device, cert, ev_tx.clone()).await {
             Ok(r) => running = Some(r),
             Err(e) => {
                 tracing::error!("could not start session: {e:#}");

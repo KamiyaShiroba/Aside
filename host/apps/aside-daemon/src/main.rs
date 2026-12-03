@@ -20,6 +20,7 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 
 mod api;
+mod v1host;
 mod desktop;
 mod sessions;
 mod strings;
@@ -69,36 +70,11 @@ fn message_box(text: &str) {
     }
 }
 
-/// Host facts for the Aside protocol control server.
-struct V1Host {
-    id: String,
-    name: String,
-    clients: Arc<ClientStore>,
-}
-
-impl aside_proto::v1::server::HostInfo for V1Host {
-    fn host_id(&self) -> String {
-        self.id.clone()
-    }
-    fn host_name(&self) -> String {
-        self.name.clone()
-    }
-    fn version(&self) -> String {
-        env!("CARGO_PKG_VERSION").to_string()
-    }
-    fn client_status(&self, cert_der: &[u8]) -> (bool, bool) {
-        match self.clients.is_paired_cert(cert_der) {
-            Some(c) => (true, c.trusted),
-            None => (false, false),
-        }
-    }
-}
-
 /// Starts the settings app (next to this exe; it is single-instance itself).
-fn open_settings() {
+fn open_settings(args: &[&str]) {
     let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("aside-settings.exe")));
     let exe = std::env::var_os("ASIDE_SETTINGS_EXE").map(Into::into).or(exe);
-    match exe.map(|p| std::process::Command::new(&p).spawn().map_err(|e| (p, e))) {
+    match exe.map(|p| std::process::Command::new(&p).args(args).spawn().map_err(|e| (p, e))) {
         Some(Ok(_)) => {}
         Some(Err((p, e))) => tracing::error!("could not start {}: {e}", p.display()),
         None => tracing::error!("settings app not found"),
@@ -150,7 +126,10 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
 
     let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<TrayEvent>();
     let tray = Tray::start(tray_tx);
-    let api = api::Api::new(settings.clone(), clients.clone(), tray.clone());
+    let v1 = Arc::new(v1host::V1Host::new(identity.unique_id.clone(), hostname.clone(), aside_proto::v1::fingerprint(&identity.cert_der), clients.clone(), tray.clone()));
+    // Commands to the session manager (started further down).
+    let (mgr_tx, mgr_rx) = mpsc::unbounded_channel::<ManagerCmd>();
+    let api = api::Api::new(settings.clone(), clients.clone(), tray.clone(), v1.clone(), mgr_tx.clone());
     api.apply(&settings.get()).await;
     tokio::spawn(async move {
         // Streaming still works without it; only the settings app can't connect.
@@ -177,9 +156,10 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
     // Aside protocol v1 (docs/protocol-v1.md): control port + `_aside._tcp` advertisement.
     let v1_listener = aside_proto::v1::server::bind(bind, aside_proto::v1::DEFAULT_PORT).await?;
     let v1_port = v1_listener.local_addr()?.port();
-    let v1_fp = aside_proto::v1::fingerprint(&identity.cert_der);
+    v1.port.store(v1_port, std::sync::atomic::Ordering::Relaxed);
+    let v1_fp = v1.fingerprint.clone();
     let v1_tls = aside_proto::v1::tls::server_config(identity.cert_der.clone(), key_der.clone())?;
-    let v1_info: Arc<dyn aside_proto::v1::server::HostInfo> = Arc::new(V1Host { id: identity.unique_id.clone(), name: hostname.clone(), clients: clients.clone() });
+    let v1_info: Arc<dyn aside_proto::v1::server::HostInfo> = v1.clone();
     tokio::spawn(async move {
         if let Err(e) = aside_proto::v1::server::serve(v1_listener, v1_tls, v1_info).await {
             tracing::error!("Aside control server stopped: {e:#}");
@@ -195,7 +175,6 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
     tokio::spawn(serve_pings(audio_sock, nv.stream.clone(), state.clone(), false));
 
     // Starts / stops aside-session processes.
-    let (mgr_tx, mgr_rx) = mpsc::unbounded_channel::<ManagerCmd>();
     let mut manager = tokio::spawn(sessions::run(nv.stream.clone(), state.clone(), bind, clients.clone(), settings.clone(), tray.clone(), mgr_rx));
 
     // Connection requests from untrusted devices -> "allow?" dialog (design §11.2).
@@ -254,7 +233,8 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
             r = &mut manager => { r??; break; }
             ev = tray_rx.recv() => match ev {
                 Some(TrayEvent::DisconnectAll) => { let _ = mgr_tx.send(ManagerCmd::DisconnectAll); }
-                Some(TrayEvent::OpenSettings) => open_settings(),
+                Some(TrayEvent::OpenSettings) => open_settings(&[]),
+                Some(TrayEvent::AddDevice) => open_settings(&["--pair"]),
                 Some(TrayEvent::OpenLogs) => { let _ = std::process::Command::new("explorer").arg(&log_dir).spawn(); }
                 Some(TrayEvent::SetTrusted(id, trusted)) => {
                     let name = clients.list().into_iter().find(|c| c.cert_der_hex == id).map(|c| c.name).unwrap_or_default();

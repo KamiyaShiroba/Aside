@@ -26,8 +26,26 @@ pub enum Msg {
         /// This client (by certificate) is paired / trusted.
         paired: bool,
         trusted: bool,
+        /// The PC blocks input from this client ("Block input"); the client's own view-only
+        /// switch is then locked on.
+        #[serde(default)]
+        input_blocked: bool,
         #[serde(default)]
         caps: Vec<String>,
+    },
+    /// Client -> host: pair with the QR secret (docs/protocol-v1.md §4.1).
+    PairQr { proof: String },
+    /// Client -> host: SPAKE2 message A (base64), pairing with the 6-digit code (§4.2).
+    PakeStart { msg: String },
+    /// Host -> client: SPAKE2 message B (base64).
+    PakeReply { msg: String },
+    /// Client -> host: key confirmation (hex).
+    PakeConfirm { mac: String },
+    /// Host -> client: pairing done. `mac` is the host's key confirmation (code pairing only).
+    Paired {
+        trusted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mac: Option<String>,
     },
     /// Either side; the sender closes the connection afterwards.
     Error { code: ErrorCode, message: String },
@@ -40,6 +58,9 @@ pub enum ErrorCode {
     NotPaired,
     BadRequest,
     Busy,
+    BadSecret,
+    BadCode,
+    PairingClosed,
 }
 
 #[cfg(test)]

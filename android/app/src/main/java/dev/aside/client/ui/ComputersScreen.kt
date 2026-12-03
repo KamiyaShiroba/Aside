@@ -52,19 +52,38 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.aside.client.DiscoveredHost
 import dev.aside.client.R
-import dev.aside.client.rememberDiscoveredHosts
+import dev.aside.client.Native
+import android.widget.Toast
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Switch
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.rememberCoroutineScope
+import dev.aside.client.HostPrefs
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
-enum class ComputerState { Connecting, Ready, Unreachable, NeedsUpdate }
+enum class ComputerState { Connecting, Ready, Unreachable, NeedsUpdate, CertChanged, UnpairedByHost, Offline }
 
-/** A PC running Aside. Online ones come from discovery; offline paired ones from M3.2 on. */
-data class Computer(val id: String, val name: String, val online: Boolean, val paired: Boolean, val state: ComputerState)
+/** A PC running Aside: online ones from discovery, offline ones from this tablet's paired list. */
+data class Computer(val host: DiscoveredHost, val state: ComputerState) {
+    val id get() = host.id.ifEmpty { host.name }
+    val name get() = host.name
+    val online get() = host.online
+    val paired get() = host.paired
+}
 
 private fun DiscoveredHost.toComputer() = Computer(
-    id = id.ifEmpty { name },
-    name = name,
-    online = true,
-    paired = paired,
-    state = when {
+    this,
+    when {
+        !online -> ComputerState.Offline
+        error == "certificateChanged" -> ComputerState.CertChanged
+        error == "unpairedByHost" -> ComputerState.UnpairedByHost
         proto != 1 -> ComputerState.NeedsUpdate
         status == "ready" -> ComputerState.Ready
         status == "probing" -> ComputerState.Connecting
@@ -75,25 +94,46 @@ private fun DiscoveredHost.toComputer() = Computer(
 /** Content width cap so cards don't stretch across a landscape tablet. */
 private val MaxContentWidth = 1040.dp
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ComputersScreen() {
-    LocalNetworkGate(
-        denied = { gate -> ComputerList(emptyList(), searching = false, gate = gate) },
-    ) {
-        ComputerList(rememberDiscoveredHosts().map { it.toComputer() }, searching = true, gate = null)
-    }
-}
-
-@Composable
-private fun ComputerList(computers: List<Computer>, searching: Boolean, gate: (@Composable () -> Unit)?) {
+fun ComputersScreen(hosts: List<DiscoveredHost>, lan: LocalNetworkPermission, onAdd: () -> Unit) {
+    val context = LocalContext.current
+    var codeFor by remember { mutableStateOf<DiscoveredHost?>(null) }
+    var forget by remember { mutableStateOf<Computer?>(null) }
+    var details by remember { mutableStateOf<String?>(null) }
+    var refreshing by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     var onlineOpen by rememberSaveable { mutableStateOf(true) }
     var offlineOpen by rememberSaveable { mutableStateOf(true) }
+    val computers = hosts.map { it.toComputer() }
     val online = computers.filter { it.online }
     val offline = computers.filter { !it.online }
     val onlineTitle = stringResource(R.string.computers_online, online.size)
     val offlineTitle = stringResource(R.string.computers_offline, offline.size)
+    val pairedMsg = stringResource(R.string.pair_done, "%s")
 
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+    val onCard: (Computer) -> Unit = { c ->
+        when {
+            !c.online || (c.state == ComputerState.Ready && c.paired) -> details = c.id
+            c.state == ComputerState.Ready || c.state == ComputerState.CertChanged || c.state == ComputerState.UnpairedByHost -> codeFor = c.host
+            else -> {}
+        }
+    }
+
+    PullToRefreshBox(
+        isRefreshing = refreshing,
+        onRefresh = {
+            refreshing = true
+            scope.launch {
+                withContext(Dispatchers.IO) { Native.refresh() }
+                // The list polls once a second; let it catch up before the spinner goes.
+                delay(1000)
+                refreshing = false
+            }
+        },
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.TopCenter,
+    ) {
         LazyColumn(
             modifier = Modifier.widthIn(max = MaxContentWidth).fillMaxWidth(),
             contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = 28.dp, bottom = 24.dp),
@@ -102,29 +142,88 @@ private fun ComputerList(computers: List<Computer>, searching: Boolean, gate: (@
             item {
                 Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(stringResource(R.string.computers_title), fontSize = 30.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                    FilledTonalButton(onClick = { /* pairing: M3.2 */ }) {
+                    FilledTonalButton(onClick = onAdd) {
                         Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(stringResource(R.string.computers_add))
                     }
                 }
             }
-            if (gate != null) {
-                item { gate() }
-            } else if (computers.isEmpty() && searching) {
+            if (!lan.allowed) {
+                item { LocalNetworkCard(lan) }
+            } else if (online.isEmpty()) {
                 item { EmptyState() }
             }
-            group("online", onlineTitle, online, onlineOpen) { onlineOpen = !onlineOpen }
-            group("offline", offlineTitle, offline, offlineOpen) { offlineOpen = !offlineOpen }
+            group("online", onlineTitle, online, onlineOpen, onCard) { onlineOpen = !onlineOpen }
+            group("offline", offlineTitle, offline, offlineOpen, onCard) { offlineOpen = !offlineOpen }
         }
+    }
+
+    codeFor?.let { h ->
+        CodePairDialog(h, onDismiss = { codeFor = null }, onPaired = { name ->
+            codeFor = null
+            Toast.makeText(context, pairedMsg.format(name), Toast.LENGTH_SHORT).show()
+        })
+    }
+    // Looked up by id so the dialog follows live changes (e.g. "Block input" switched on the PC).
+    details?.let { id -> computers.find { it.id == id } }?.let { c ->
+        HostDialog(c, onDismiss = { details = null }, onForget = { details = null; forget = c })
+    }
+    forget?.let { c ->
+        AlertDialog(
+            onDismissRequest = { forget = null },
+            text = { Text(stringResource(R.string.computers_forget_confirm, c.name)) },
+            confirmButton = { TextButton(onClick = { Native.forget(c.id); forget = null }) { Text(stringResource(R.string.computers_forget)) } },
+            dismissButton = { TextButton(onClick = { forget = null }) { Text(stringResource(R.string.pair_cancel)) } },
+        )
     }
 }
 
-private fun LazyListScope.group(key: String, title: String, items: List<Computer>, open: Boolean, toggle: () -> Unit) {
+/** A paired PC: this tablet's settings for it, and "Remove". */
+@Composable
+private fun HostDialog(c: Computer, onDismiss: () -> Unit, onForget: () -> Unit) {
+    val context = LocalContext.current
+    var viewOnly by remember(c.id) { mutableStateOf(HostPrefs.viewOnly(context, c.id)) }
+    val locked = c.host.inputBlocked
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(c.name) },
+        text = {
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f).padding(end = 16.dp)) {
+                        Text(stringResource(R.string.host_view_only), fontSize = 16.sp)
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            stringResource(if (locked) R.string.host_view_only_locked else R.string.host_view_only_hint),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 13.sp,
+                        )
+                    }
+                    Switch(
+                        checked = locked || viewOnly,
+                        enabled = !locked,
+                        onCheckedChange = { viewOnly = it; HostPrefs.setViewOnly(context, c.id, it) },
+                    )
+                }
+                if (c.online) {
+                    Spacer(Modifier.height(16.dp))
+                    Text(stringResource(R.string.computers_connect_soon), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.host_done)) } },
+        dismissButton = {
+            TextButton(onClick = onForget) { Text(stringResource(R.string.computers_forget), color = MaterialTheme.colorScheme.error) }
+        },
+    )
+}
+
+private fun LazyListScope.group(key: String, title: String, items: List<Computer>, open: Boolean, onCard: (Computer) -> Unit, toggle: () -> Unit) {
     if (items.isEmpty()) return
     item(key = "header-$key") { GroupHeader(title, open, toggle) }
     if (open) {
-        items(items, key = { it.id }) { ComputerCard(it) }
+        items(items, key = { "$key-${it.id}" }) { ComputerCard(it) { onCard(it) } }
     }
 }
 
@@ -147,12 +246,12 @@ private fun GroupHeader(title: String, open: Boolean, toggle: () -> Unit) {
 }
 
 @Composable
-private fun ComputerCard(c: Computer) {
+private fun ComputerCard(c: Computer, onClick: () -> Unit) {
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surface,
         modifier = Modifier.fillMaxWidth().height(104.dp),
-        onClick = { /* connect: M3.3 */ },
+        onClick = onClick,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Thumbnail(c, Modifier.width(176.dp).fillMaxHeight())
@@ -173,10 +272,13 @@ private fun ComputerCard(c: Computer) {
                                 ComputerState.Connecting -> R.string.computers_connecting
                                 ComputerState.Unreachable -> R.string.computers_unreachable
                                 ComputerState.NeedsUpdate -> R.string.computers_needs_update
+                                ComputerState.CertChanged -> R.string.computers_cert_changed
+                                ComputerState.UnpairedByHost -> R.string.computers_unpaired_by_host
+                                ComputerState.Offline -> R.string.computers_paired
                                 ComputerState.Ready -> if (c.paired) R.string.computers_paired else R.string.computers_not_paired
                             },
                         ),
-                        color = if (c.state == ComputerState.Unreachable || c.state == ComputerState.NeedsUpdate) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (c.state in setOf(ComputerState.Unreachable, ComputerState.NeedsUpdate, ComputerState.CertChanged, ComputerState.UnpairedByHost)) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 13.sp,
                     )
                 }

@@ -27,6 +27,7 @@ pub async fn run(
     control_bind: SocketAddr,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     input_opts: aside_proto::ipc::InputOptions,
+    mut input_updates: tokio::sync::mpsc::UnboundedReceiver<aside_proto::ipc::InputOptions>,
     emit: impl Fn(SessionEvent),
 ) -> anyhow::Result<String> {
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<ControlEvent>();
@@ -40,6 +41,10 @@ pub async fn run(
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     loop {
         tokio::select! {
+            Some(o) = input_updates.recv() => {
+                let _ = input.tx.send(crate::input::Msg::Options(o));
+                continue;
+            }
             _ = shutdown.changed() => {
                 // Graceful end: tell the client (0x0109), give ENet a moment to deliver it.
                 control.terminate();

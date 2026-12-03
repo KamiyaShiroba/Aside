@@ -14,8 +14,11 @@ pub enum Request {
     GetState,
     SetSettings { settings: Settings },
     SetTrusted { id: String, trusted: bool },
-    SetViewOnly { id: String, view_only: bool },
+    SetBlockInput { id: String, block_input: bool },
     Unpair { id: String },
+    /// Opens (or renews) the "add device" window: QR code + 6-digit code.
+    StartPairing,
+    StopPairing,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -25,7 +28,8 @@ pub struct Device {
     pub id: String,
     pub name: String,
     pub trusted: bool,
-    pub view_only: bool,
+    /// Input from this device is ignored (PC-side override of the tablet's own view-only).
+    pub block_input: bool,
     /// Unix seconds, if known.
     pub paired_at: Option<u64>,
     pub connected: bool,
@@ -36,6 +40,28 @@ pub struct Device {
 pub struct Language {
     pub tag: String,
     pub name: String,
+}
+
+/// The open "add device" window.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pairing {
+    /// `aside://pair?...` (docs/protocol-v1.md §4.1), shown as a QR code.
+    pub qr: String,
+    /// 6-digit code (§4.2).
+    pub code: String,
+    /// Unix seconds.
+    pub expires_at: u64,
+    /// False after too many wrong codes (the QR code still works).
+    pub code_usable: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastPaired {
+    pub name: String,
+    /// Unix seconds.
+    pub at: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -49,6 +75,10 @@ pub struct State {
     /// False when the recall shortcut could not be registered.
     pub recall_hotkey_ok: bool,
     pub version: String,
+    #[serde(default)]
+    pub pairing: Option<Pairing>,
+    #[serde(default)]
+    pub last_paired: Option<LastPaired>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -67,8 +97,8 @@ mod tests {
 
     #[test]
     fn request_json_shape() {
-        let r: Request = serde_json::from_str(r#"{"op":"setViewOnly","id":"ab","viewOnly":true}"#).unwrap();
-        assert!(matches!(r, Request::SetViewOnly { view_only: true, .. }));
+        let r: Request = serde_json::from_str(r#"{"op":"setBlockInput","id":"ab","blockInput":true}"#).unwrap();
+        assert!(matches!(r, Request::SetBlockInput { block_input: true, .. }));
         let r: Request = serde_json::from_str(r#"{"op":"setSettings","settings":{"mouseGuard":false}}"#).unwrap();
         assert!(matches!(r, Request::SetSettings { settings } if !settings.mouse_guard && settings.trackpad_speed == 1.0));
         assert_eq!(serde_json::to_string(&Request::GetState).unwrap(), r#"{"op":"getState"}"#);

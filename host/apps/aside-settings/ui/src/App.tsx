@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { ChevronDown, ChevronLeft, ChevronRight, Copy, Info, Keyboard, Minus, Monitor, MousePointer2, Settings as Gear, SlidersHorizontal, Square, TabletSmartphone, X } from 'lucide-react'
+import { ChevronDown, ChevronLeft, ChevronRight, Copy, Info, Plus, Keyboard, Minus, Monitor, MousePointer2, Settings as Gear, SlidersHorizontal, Square, TabletSmartphone, X } from 'lucide-react'
 import { call, type Device, type Request, type Settings, type State } from './api'
 import { I18nProvider, useT } from './i18n'
 import { fromShortcut, toShortcut } from './hotkey'
+import { PairDialog } from './PairDialog'
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { Alert } from '@/components/arc/alert/alert'
 import { Badge } from '@/components/arc/badge/badge'
 import { Button } from '@/components/arc/button/button'
@@ -129,6 +132,14 @@ function Shell({ state, send, error }: { state: State; send: (r: Request) => Pro
   const [page, setPage] = useStored<Page>('page', 'devices')
   const [collapsed, setCollapsed] = useStored<string[]>('collapsed', [])
   const [deviceId, setDeviceId] = useState<string | null>(null)
+  const [pairing, setPairing] = useState(false)
+  const openPairing = () => { go('devices'); setPairing(true) }
+  // Tray "Add a device…": launched with --pair, or asked again while already open.
+  useEffect(() => {
+    void invoke<boolean>('started_for_pairing').then(yes => { if (yes) openPairing() })
+    const off = listen('open-pairing', () => openPairing())
+    return () => void off.then(f => f())
+  }, [])
   const set = (patch: Partial<Settings>) => void send({ op: 'setSettings', settings: { ...state.settings, ...patch } })
   const go = (p: Page) => { setPage(p); setDeviceId(null) }
   const device = state.devices.find(d => d.id === deviceId) ?? null
@@ -165,9 +176,13 @@ function Shell({ state, send, error }: { state: State; send: (r: Request) => Pro
           {device ? (
             <button className="back" onClick={() => setDeviceId(null)}><ChevronLeft size={16} />{t('settings-device-back')}</button>
           ) : null}
-          <h1>{device ? device.name : t(pageTitle(page))}</h1>
+          <div className="page-head">
+            <h1>{device ? device.name : t(pageTitle(page))}</h1>
+            {page === 'devices' && !device && <Button variant="secondary" size="sm" onClick={() => setPairing(true)}><Plus size={15} />{t('settings-add-device')}</Button>}
+          </div>
           {error && <Alert className="error-banner" tone="danger" title={error} />}
-          {page === 'devices' && (device ? <DeviceDetail d={device} lang={state.language} send={send} onGone={() => setDeviceId(null)} /> : <Devices devices={state.devices} onOpen={setDeviceId} />)}
+          {page === 'devices' && (device ? <DeviceDetail d={device} lang={state.language} send={send} onGone={() => setDeviceId(null)} /> : <Devices devices={state.devices} onOpen={setDeviceId} onAdd={() => setPairing(true)} />)}
+          <PairDialog open={pairing} onClose={() => setPairing(false)} state={state} send={send} />
           {page === 'display' && (
             <List>
               <Row title={t('settings-mouse-guard')} hint={t('settings-mouse-guard.hint')}>
@@ -290,7 +305,7 @@ function Shortcuts({ state, set }: { state: State; set: (p: Partial<Settings>) =
   )
 }
 
-function Devices({ devices, onOpen }: { devices: Device[]; onOpen: (id: string) => void }) {
+function Devices({ devices, onOpen, onAdd }: { devices: Device[]; onOpen: (id: string) => void; onAdd: () => void }) {
   const t = useT()
   const [bannerClosed, setBannerClosed] = useStored('pairBannerClosed', false)
   const [open, setOpen] = useState(true)
@@ -302,6 +317,7 @@ function Devices({ devices, onOpen }: { devices: Device[]; onOpen: (id: string) 
           <div className="banner-text">
             <div className="banner-title">{t('settings-pair-banner-title')}</div>
             <div className="banner-body">{t('settings-pair-banner-body')}</div>
+            <Button size="sm" className="banner-action" onClick={onAdd}><Plus size={15} />{t('settings-add-device')}</Button>
           </div>
           {devices.length > 0 && (
             <button className="icon-button" aria-label={t('settings-window-close')} onClick={() => setBannerClosed(true)}><X size={16} /></button>
@@ -322,7 +338,7 @@ function Devices({ devices, onOpen }: { devices: Device[]; onOpen: (id: string) 
                   <span className="device-name">{d.name}</span>
                   {d.connected && <Badge tone="success" size="sm" dot>{t('settings-device-connected')}</Badge>}
                   {!d.trusted && <Badge tone="warning" size="sm">{t('settings-device-untrusted')}</Badge>}
-                  {d.viewOnly && <Badge tone="info" size="sm">{t('settings-device-view-only')}</Badge>}
+                  {d.blockInput && <Badge tone="info" size="sm">{t('settings-device-block-input')}</Badge>}
                   <ChevronRight size={16} className="row-chevron" />
                 </button>
               ))}
@@ -348,8 +364,8 @@ function DeviceDetail({ d, lang, send, onGone }: { d: Device; lang: string; send
         <Row title={t('settings-device-trusted')} hint={t('settings-device-trusted.hint')}>
           <Switch aria-label={t('settings-device-trusted')} checked={d.trusted} onCheckedChange={v => void send({ op: 'setTrusted', id: d.id, trusted: v })} />
         </Row>
-        <Row title={t('settings-device-view-only')} hint={t('settings-device-view-only.hint')}>
-          <Switch aria-label={t('settings-device-view-only')} checked={d.viewOnly} onCheckedChange={v => void send({ op: 'setViewOnly', id: d.id, viewOnly: v })} />
+        <Row title={t('settings-device-block-input')} hint={t('settings-device-block-input.hint')}>
+          <Switch aria-label={t('settings-device-block-input')} checked={d.blockInput} onCheckedChange={v => void send({ op: 'setBlockInput', id: d.id, blockInput: v })} />
         </Row>
         <Row title={t('settings-device-unpair')}>
           <Button variant="danger" size="sm" onClick={() => setConfirm(true)}>{t('settings-device-unpair')}</Button>
