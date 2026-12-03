@@ -126,9 +126,16 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
 
     let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<TrayEvent>();
     let tray = Tray::start(tray_tx);
-    let v1 = Arc::new(v1host::V1Host::new(identity.unique_id.clone(), hostname.clone(), aside_proto::v1::fingerprint(&identity.cert_der), clients.clone(), tray.clone()));
     // Commands to the session manager (started further down).
     let (mgr_tx, mgr_rx) = mpsc::unbounded_channel::<ManagerCmd>();
+    let v1 = Arc::new(v1host::V1Host::new(
+        identity.unique_id.clone(),
+        hostname.clone(),
+        aside_proto::v1::fingerprint(&identity.cert_der),
+        clients.clone(),
+        tray.clone(),
+        mgr_tx.clone(),
+    ));
     let api = api::Api::new(settings.clone(), clients.clone(), tray.clone(), v1.clone(), mgr_tx.clone());
     api.apply(&settings.get()).await;
     tokio::spawn(async move {

@@ -139,6 +139,17 @@ pub fn create_texture(
 
 /// GDI device name (e.g. `\\.\DISPLAY55`) of the first active display whose adapter
 /// description contains `needle` (e.g. "Virtual Display Driver").
+/// Current mode of a display (`\\.\DISPLAY3`): (width, height, refresh Hz).
+pub fn display_mode(device_name: &str) -> Option<(u32, u32, u32)> {
+    let name: Vec<u16> = device_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    if unsafe { EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool() {
+        Some((dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency))
+    } else {
+        None
+    }
+}
+
 pub fn display_by_adapter_string(needle: &str) -> Option<String> {
     use windows::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE};
     let needle = needle.to_lowercase();

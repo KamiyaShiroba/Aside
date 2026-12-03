@@ -61,4 +61,16 @@ object Native {
 
     /** Forget a paired host on this tablet. */
     external fun forget(hostId: String)
+
+    /**
+     * Start streaming from a paired host into [surface]. Returns at once; poll [streamStats].
+     * [codecs]: hardware decoders, preferred first, comma-separated ("hevc,h264").
+     */
+    external fun streamStart(hostId: String, surface: android.view.Surface, width: Int, height: Int, fps: Int, bitrateKbps: Int, codecs: String, viewOnly: Boolean): Boolean
+    external fun streamStop()
+    /** Change stream parameters mid-session; 0 = unchanged. */
+    external fun streamChange(width: Int, height: Int, fps: Int, bitrateKbps: Int)
+    external fun streamViewOnly(on: Boolean)
+    /** JSON stream::StreamStats ("{}" when not streaming). */
+    external fun streamStats(): String
 }

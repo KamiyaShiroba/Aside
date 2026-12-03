@@ -69,52 +69,67 @@ pub fn encode(data: &[&[u8]], parity: &mut [Vec<u8>]) {
     }
 }
 
-/// Recovers missing data shards (test helper; the client does this in practice).
-/// `shards[k]` is Some for received shards (data 0..ds, parity ds..ds+ps).
+/// Recovers missing data shards. `shards[k]` is Some for received shards (data 0..ds, parity
+/// ds..ds+ps). Solves only for the k missing data shards with k parity shards (a k x k system),
+/// so the cost is O(k * ds * len) instead of inverting the whole ds x ds matrix: one or two lost
+/// packets in a 200-packet block take well under a millisecond on a phone.
 pub fn reconstruct(ds: usize, ps: usize, shards: &mut [Option<Vec<u8>>]) -> bool {
-    let len = shards.iter().flatten().next().map(|s| s.len()).unwrap_or(0);
-    // Rows of the full generator: identity for data, coef rows for parity.
-    let row_of = |k: usize| -> Vec<u8> {
-        (0..ds).map(|i| if k < ds { (k == i) as u8 } else { coef(ds, ps, k - ds, i) }).collect()
-    };
-    let avail: Vec<usize> = (0..ds + ps).filter(|&k| shards[k].is_some()).take(ds).collect();
-    if avail.len() < ds {
+    let missing: Vec<usize> = (0..ds).filter(|&i| shards[i].is_none()).collect();
+    let k = missing.len();
+    if k == 0 {
+        return true;
+    }
+    let parity: Vec<usize> = (0..ps).filter(|&j| shards[ds + j].is_some()).take(k).collect();
+    if parity.len() < k {
         return false;
     }
-    // Invert the ds x ds matrix of available rows (Gauss-Jordan over GF(256)).
-    let mut m: Vec<Vec<u8>> = avail.iter().map(|&k| row_of(k)).collect();
-    let mut inv: Vec<Vec<u8>> = (0..ds).map(|r| (0..ds).map(|c| (r == c) as u8).collect()).collect();
-    for c in 0..ds {
-        let Some(p) = (c..ds).find(|&r| m[r][c] != 0) else { return false };
-        m.swap(c, p);
+    let g = gf();
+    // Syndromes: parity_j minus the contribution of the data shards we have
+    // = sum over missing m of coef(j, m) * d_m   (GF(2^8): minus is xor).
+    let mut syn: Vec<Vec<u8>> = parity.iter().map(|&j| shards[ds + j].clone().unwrap()).collect();
+    for (r, &j) in parity.iter().enumerate() {
+        for i in 0..ds {
+            if let Some(d) = &shards[i] {
+                let row = &g.mul[coef(ds, ps, j, i) as usize];
+                for (s, b) in syn[r].iter_mut().zip(d.iter()) {
+                    *s ^= row[*b as usize];
+                }
+            }
+        }
+    }
+    // Invert the k x k matrix A[r][c] = coef(parity_r, missing_c) (Gauss-Jordan).
+    let mut a: Vec<Vec<u8>> = parity.iter().map(|&j| missing.iter().map(|&m| coef(ds, ps, j, m)).collect()).collect();
+    let mut inv: Vec<Vec<u8>> = (0..k).map(|r| (0..k).map(|c| (r == c) as u8).collect()).collect();
+    for c in 0..k {
+        let Some(p) = (c..k).find(|&r| a[r][c] != 0) else { return false };
+        a.swap(c, p);
         inv.swap(c, p);
-        let f = gf_inv(m[c][c]);
-        for x in 0..ds {
-            m[c][x] = gf_mul(m[c][x], f);
+        let f = gf_inv(a[c][c]);
+        for x in 0..k {
+            a[c][x] = gf_mul(a[c][x], f);
             inv[c][x] = gf_mul(inv[c][x], f);
         }
-        for r in 0..ds {
-            if r != c && m[r][c] != 0 {
-                let f = m[r][c];
-                for x in 0..ds {
-                    m[r][x] ^= gf_mul(f, m[c][x]);
+        for r in 0..k {
+            if r != c && a[r][c] != 0 {
+                let f = a[r][c];
+                for x in 0..k {
+                    a[r][x] ^= gf_mul(f, a[c][x]);
                     inv[r][x] ^= gf_mul(f, inv[c][x]);
                 }
             }
         }
     }
-    let inputs: Vec<Vec<u8>> = avail.iter().map(|&k| shards[k].clone().unwrap()).collect();
-    for d in 0..ds {
-        if shards[d].is_none() {
-            let mut out = vec![0u8; len];
-            for (r, input) in inputs.iter().enumerate() {
-                let f = inv[d][r];
-                for (o, b) in out.iter_mut().zip(input) {
-                    *o ^= gf_mul(f, *b);
-                }
+    // d_missing[c] = sum over r of inv[c][r] * syn[r].
+    let len = syn[0].len();
+    for (c, &m) in missing.iter().enumerate() {
+        let mut out = vec![0u8; len];
+        for (r, sy) in syn.iter().enumerate() {
+            let row = &g.mul[inv[c][r] as usize];
+            for (o, b) in out.iter_mut().zip(sy.iter()) {
+                *o ^= row[*b as usize];
             }
-            shards[d] = Some(out);
         }
+        shards[m] = Some(out);
     }
     true
 }
@@ -153,6 +168,35 @@ mod tests {
         assert!(reconstruct(ds, ps, &mut shards));
         for i in 0..ds {
             assert_eq!(shards[i].as_ref().unwrap(), &data[i]);
+        }
+    }
+
+    #[test]
+    fn recovers_any_losses_up_to_parity_count() {
+        for &(ds, ps) in &[(1usize, 2usize), (10, 3), (60, 12), (200, 40)] {
+            let data: Vec<Vec<u8>> = (0..ds).map(|i| (0..64).map(|b| (i * 31 + b * 7) as u8).collect()).collect();
+            let mut parity = vec![vec![0u8; 64]; ps];
+            let refs: Vec<&[u8]> = data.iter().map(|d| d.as_slice()).collect();
+            encode(&refs, &mut parity);
+            for trial in 0..20u64 {
+                let mut shards: Vec<Option<Vec<u8>>> = data.iter().cloned().chain(parity.iter().cloned()).map(Some).collect();
+                // Lose `ps` shards at pseudo-random positions (data and parity mixed).
+                let mut x = trial.wrapping_mul(0x9E3779B97F4A7C15) ^ (ds as u64);
+                let mut lost = 0;
+                while lost < ps {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let k = (x % (ds + ps) as u64) as usize;
+                    if shards[k].take().is_some() {
+                        lost += 1;
+                    }
+                }
+                assert!(reconstruct(ds, ps, &mut shards), "ds={ds} ps={ps} trial={trial}");
+                for i in 0..ds {
+                    assert_eq!(shards[i].as_ref().unwrap(), &data[i], "ds={ds} ps={ps} shard {i}");
+                }
+            }
         }
     }
 }

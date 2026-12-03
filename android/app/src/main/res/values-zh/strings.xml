@@ -51,12 +51,40 @@
     <string name="computers_offline_state">离线</string>
     <string name="computers_forget">移除</string>
     <string name="computers_forget_confirm">要在这台平板上移除 %1$s 吗？以后可以重新配对。</string>
+    <string name="computers_more">更多</string>
     <string name="computers_connect_soon">串流功能在下一个版本加入。</string>
 
     <string name="host_view_only">仅观看</string>
     <string name="host_view_only_hint">只显示画面，不向电脑发送触控、笔和键盘输入。</string>
     <string name="host_view_only_locked">电脑端已禁用这台平板的输入（Aside 设置 → 设备）。</string>
     <string name="host_done">完成</string>
+
+    <string name="stream_connecting">正在连接 %1$s…</string>
+    <string name="stream_waiting">等待 %1$s 上允许这台平板…</string>
+    <string name="stream_ended">会话已结束。</string>
+    <string name="stream_err_denied">电脑端拒绝了连接。</string>
+    <string name="stream_err_unreachable">连不上电脑。请确认电脑上的 Aside 正在运行，并且两台设备在同一网络。</string>
+    <string name="stream_err_lost">连接丢失：重连 30 秒仍连不上电脑。请检查网络后重试。</string>
+    <string name="stream_err_host_ended">电脑结束了会话（%1$s）。</string>
+    <string name="stream_err_decoder">这台平板无法解码视频。</string>
+    <string name="stream_err_failed">无法开始串流：%1$s</string>
+    <string name="stream_stalled">网络不稳定，正在等待画面…</string>
+    <string name="stream_reconnecting">网络不佳，正在尝试重连…</string>
+    <string name="stream_disconnect">断开</string>
+    <string name="stream_wifi_24">平板连的是 2.4 GHz Wi-Fi，换到 5 GHz 画面会更稳</string>
+    <string name="stream_back">返回</string>
+    <string name="stream_retry">重试</string>
+    <string name="stream_stats_idle">画面静止</string>
+    <string name="stream_stats_rates">接收 %1$s fps · 显示 %2$s fps · %3$s Mbps</string>
+    <string name="stream_stats_latency">电脑 %1$s ms · 解码 %2$s ms</string>
+    <string name="stream_stats_loss">丢帧 %1$d · 跳过 %2$d · FEC 已修复 %3$d 个包</string>
+
+    <string name="stream_menu_resolution">分辨率</string>
+    <string name="stream_menu_native">原生</string>
+    <string name="stream_menu_fps">帧率</string>
+    <string name="stream_menu_bitrate">码率（Mbps）· 推荐 150 以下</string>
+    <string name="stream_menu_bitrate_high">超过 150 Mbps 时网络压力较大，可能丢帧。</string>
+    <string name="stream_menu_auto">自动 · %1$d</string>
 
     <string name="settings_title">设置</string>
     <string name="settings_about">关于</string>

@@ -35,8 +35,15 @@ pub struct EncodedFrame {
     pub keyframe: bool,
     /// QPC (100 ns) when the captured frame arrived; for latency stats.
     pub captured_at: i64,
+    /// QPC (100 ns) when the frame went into the encoder (after pacing and colour conversion).
+    pub fed_at: i64,
     pub encoded_at: i64,
     pub kind: FrameKind,
+    /// Stored in this long-term reference slot (the sender remembers its frame number).
+    pub ltr_slot: Option<u8>,
+    /// Encoded from a long-term reference only, on a recovery request: a receiver that lost
+    /// frames since that reference can continue from here without a keyframe.
+    pub recovery: bool,
 }
 
 /// Why a frame was encoded.
@@ -90,9 +97,13 @@ impl Geometry {
 pub struct VideoPipeline {
     stop: Arc<AtomicBool>,
     idr: Arc<AtomicBool>,
+    /// Pending recovery request: long-term slot + 1 (0 = none).
+    recover: Arc<std::sync::atomic::AtomicU32>,
     thread: Option<JoinHandle<()>>,
     pub description: String,
     pub geometry: Geometry,
+    /// Long-term references work: losses can be repaired without a keyframe.
+    pub ltr: bool,
 }
 
 /// Re-encode the last frame when nothing changed for this long (keeps the stream alive).
@@ -107,18 +118,24 @@ impl VideoPipeline {
     pub fn start(params: VideoParams, sink: impl FnMut(EncodedFrame) + Send + 'static) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let idr = Arc::new(AtomicBool::new(false));
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(String, Geometry)>>();
-        let (s, i) = (stop.clone(), idr.clone());
+        let recover = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(String, Geometry, bool)>>();
+        let (s, i, rc) = (stop.clone(), idr.clone(), recover.clone());
         let thread = std::thread::Builder::new()
             .name("aside-video".into())
             .spawn(move || {
-                if let Err(e) = run(params, sink, s, i, &ready_tx) {
+                if let Err(e) = run(params, sink, s, i, rc, &ready_tx) {
                     tracing::error!("video pipeline stopped: {e:#}");
                     let _ = ready_tx.send(Err(e));
                 }
             })?;
-        let (description, geometry) = ready_rx.recv().map_err(|_| anyhow!("video thread exited during start-up"))??;
-        Ok(Self { stop, idr, thread: Some(thread), description, geometry })
+        let (description, geometry, ltr) = ready_rx.recv().map_err(|_| anyhow!("video thread exited during start-up"))??;
+        Ok(Self { stop, idr, recover, thread: Some(thread), description, geometry, ltr })
+    }
+
+    /// Encode the next frame from long-term reference `slot` (see `EncodedFrame::recovery`).
+    pub fn request_recovery(&self, slot: u8) {
+        self.recover.store(slot as u32 + 1, Ordering::Release);
     }
 
     pub fn request_idr(&self) {
@@ -140,7 +157,8 @@ fn run(
     mut sink: impl FnMut(EncodedFrame),
     stop: Arc<AtomicBool>,
     idr: Arc<AtomicBool>,
-    ready: &mpsc::Sender<Result<(String, Geometry)>>,
+    recover: Arc<std::sync::atomic::AtomicU32>,
+    ready: &mpsc::Sender<Result<(String, Geometry, bool)>>,
 ) -> Result<()> {
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
@@ -188,7 +206,12 @@ fn run(
         fit_w: fit.right - fit.left,
         fit_h: fit.bottom - fit.top,
     };
-    let _ = ready.send(Ok((desc, geometry)));
+    let ltr = enc.ltr;
+    if ltr {
+        tracing::info!("long-term references on ({} slots, one every {LTR_EVERY} frames)", crate::encode::LTR_SLOTS);
+    }
+    let _ = ready.send(Ok((desc, geometry, ltr)));
+    let mut lt = LtrState::default();
 
     let frame_dur = 10_000_000 / p.fps.max(1) as i64;
     let t0 = now_100ns();
@@ -199,7 +222,7 @@ fn run(
     let interval = Duration::from_nanos(1_000_000_000 / p.fps.max(1) as u64);
     let mut next_due = Instant::now();
     let mut pending: Option<crate::capture::CapturedFrame> = None;
-    let mut inflight: HashMap<i64, (i64, FrameKind)> = HashMap::new();
+    let mut inflight: HashMap<i64, Inflight> = HashMap::new();
     let mut last_sample_time = -1i64;
     let mut refines_left = 0u8;
     let mut recent: std::collections::VecDeque<Instant> = std::collections::VecDeque::new();
@@ -210,8 +233,17 @@ fn run(
                 Event::NeedInput => need_input += 1,
                 Event::HaveOutput => {
                     if let Some(f) = enc.take_output()? {
-                        let (captured_at, kind) = inflight.remove(&f.sample_time).unwrap_or((0, FrameKind::New));
-                        sink(EncodedFrame { data: f.data, keyframe: f.keyframe, captured_at, encoded_at: now_100ns(), kind });
+                        let x = inflight.remove(&f.sample_time).unwrap_or(Inflight { captured_at: 0, fed_at: 0, kind: FrameKind::New, ltr_slot: None, recovery: false });
+                        sink(EncodedFrame {
+                            data: f.data,
+                            keyframe: f.keyframe,
+                            captured_at: x.captured_at,
+                            fed_at: x.fed_at,
+                            encoded_at: now_100ns(),
+                            kind: x.kind,
+                            ltr_slot: x.ltr_slot,
+                            recovery: x.recovery && !f.keyframe,
+                        });
                     }
                 }
                 Event::Other(_) => {}
@@ -242,7 +274,7 @@ fn run(
                 enc.set_quality_boost(false);
                 conv.convert(cf.slot, next_nv12)?;
                 ring.0.release(cf.slot);
-                feed(&enc, &idr, &nv12[next_nv12], cf.arrived - t0, frame_dur, &mut last_sample_time, &mut inflight, cf.arrived, FrameKind::New)?;
+                feed(&enc, &idr, &recover, &mut lt, &nv12[next_nv12], cf.arrived - t0, frame_dur, &mut last_sample_time, &mut inflight, cf.arrived, FrameKind::New)?;
                 last_nv12 = Some(next_nv12);
                 next_nv12 = (next_nv12 + 1) % nv12.len();
                 refines_left = REFINE_FRAMES;
@@ -254,14 +286,14 @@ fn run(
                     // Static picture: spend the idle bandwidth on detail.
                     enc.set_quality_boost(true);
                     Some(FrameKind::Refine)
-                } else if idle >= REPEAT_AFTER || idr.load(Ordering::Acquire) {
+                } else if idle >= REPEAT_AFTER || idr.load(Ordering::Acquire) || recover.load(Ordering::Acquire) != 0 {
                     Some(FrameKind::KeepAlive)
                 } else {
                     None
                 };
                 if let Some(kind) = kind {
                     let now = now_100ns();
-                    feed(&enc, &idr, &nv12[i], now - t0, frame_dur, &mut last_sample_time, &mut inflight, now, kind)?;
+                    feed(&enc, &idr, &recover, &mut lt, &nv12[i], now - t0, frame_dur, &mut last_sample_time, &mut inflight, now, kind)?;
                     fed = true;
                 }
             }
@@ -296,15 +328,37 @@ fn run(
     Ok(())
 }
 
+/// A frame in the encoder.
+struct Inflight {
+    captured_at: i64,
+    fed_at: i64,
+    kind: FrameKind,
+    ltr_slot: Option<u8>,
+    recovery: bool,
+}
+
+/// Long-term reference marking: one frame every LTR_EVERY, slots in turn.
+#[derive(Default)]
+struct LtrState {
+    since_mark: u32,
+    next_slot: u32,
+}
+
+/// A frame is kept as long-term reference this often (about 0.2 s at 144 fps): a recovery
+/// frame then reaches back at most this far.
+const LTR_EVERY: u32 = 30;
+
 #[allow(clippy::too_many_arguments)]
 fn feed(
     enc: &Encoder,
     idr: &AtomicBool,
+    recover: &std::sync::atomic::AtomicU32,
+    lt: &mut LtrState,
     tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
     mut sample_time: i64,
     dur: i64,
     last: &mut i64,
-    inflight: &mut HashMap<i64, (i64, FrameKind)>,
+    inflight: &mut HashMap<i64, Inflight>,
     captured_at: i64,
     kind: FrameKind,
 ) -> Result<()> {
@@ -312,10 +366,34 @@ fn feed(
         sample_time = *last + 1;
     }
     *last = sample_time;
-    if idr.swap(false, Ordering::AcqRel) && !enc.force_keyframe() {
-        tracing::warn!("encoder refused forced keyframe");
+    let mut ltr_slot = None;
+    let mut recovery = false;
+    if idr.swap(false, Ordering::AcqRel) {
+        if !enc.force_keyframe() {
+            tracing::warn!("encoder refused forced keyframe");
+        }
+        recover.store(0, Ordering::Release);
+        // A keyframe empties the reference buffers: keep it as long-term reference right away.
+        if enc.ltr && enc.mark_ltr(0) {
+            ltr_slot = Some(0);
+            lt.next_slot = 1;
+            lt.since_mark = 0;
+        }
+    } else if let r @ 1.. = recover.swap(0, Ordering::AcqRel) {
+        recovery = enc.use_ltr(r - 1);
+        if !recovery {
+            tracing::warn!("encoder refused long-term reference recovery");
+        }
     }
-    inflight.insert(sample_time, (captured_at, kind));
+    if enc.ltr && ltr_slot.is_none() && !recovery {
+        lt.since_mark += 1;
+        if lt.since_mark >= LTR_EVERY && enc.mark_ltr(lt.next_slot) {
+            ltr_slot = Some(lt.next_slot);
+            lt.next_slot = (lt.next_slot + 1) % crate::encode::LTR_SLOTS;
+            lt.since_mark = 0;
+        }
+    }
+    inflight.insert(sample_time, Inflight { captured_at, fed_at: now_100ns(), kind, ltr_slot: ltr_slot.map(|s| s as u8), recovery });
     enc.feed(tex, sample_time, dur)?;
     Ok(())
 }

@@ -59,8 +59,11 @@ dependencies {
 val cargoBuild = tasks.register<Exec>("cargoBuild") {
     val hostDir = rootProject.file("../host")
     workingDir = hostDir
-    val profile = if (gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }) listOf("--release") else emptyList()
-    commandLine(listOf("cargo", "ndk", "-t", "arm64-v8a", "-P", "26", "-o", file("src/main/jniLibs").absolutePath, "build", "-p", "aside-client") + profile)
+    // Always optimized: the core decrypts, repairs and reassembles 100+ Mbit/s of video in real
+    // time, which an unoptimized build can't keep up with (debug APKs included).
+    commandLine(listOf("cargo", "ndk", "-t", "arm64-v8a", "-P", "26", "-o", file("src/main/jniLibs").absolutePath, "build", "-p", "aside-client", "--release"))
+    // ARMv8 AES / PMULL instructions for AES-GCM (the RustCrypto crates use software otherwise).
+    environment("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS", "--cfg aes_armv8 --cfg polyval_armv8")
     val sdkDir = Properties().apply { rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) } }
         .getProperty("sdk.dir") ?: System.getenv("ANDROID_HOME") ?: error("set sdk.dir in local.properties or ANDROID_HOME")
     environment("ANDROID_NDK_HOME", File(sdkDir, "ndk/${android.ndkVersion}").absolutePath)

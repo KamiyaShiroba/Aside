@@ -4,11 +4,15 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use std::future::Future;
+use std::pin::Pin;
+
 use anyhow::{Context, Result};
+use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::net::TcpListener;
 
 use super::frame::{read_msg, write_msg};
-use super::msg::{ErrorCode, Msg};
+use super::msg::{ErrorCode, Msg, StartRequest};
 use super::pairing::{confirm, macs_equal, Pake, PairingWindow};
 use super::{fingerprint, PROTO};
 
@@ -29,7 +33,29 @@ pub trait HostInfo: Send + Sync + 'static {
     fn pairing(&self) -> &std::sync::Mutex<Option<PairingWindow>>;
     /// Stores a newly paired client; returns whether it is trusted.
     fn add_paired(&self, cert_der: &[u8], device_id: &str, device_name: &str, peer: SocketAddr) -> Result<bool>;
+    /// A paired client asked to stream (§5.1). Messages for the client go to `out` (`started`,
+    /// `streamChanged`, `options`, `ended`). The returned link takes the client's messages;
+    /// dropping it means the control connection closed.
+    fn start_session(&self, _req: SessionRequest, _out: UnboundedSender<Msg>) -> StartFuture {
+        Box::pin(async { Err((ErrorCode::Busy, "streaming is not supported by this host".to_string())) })
+    }
 }
+
+/// A `start` from a paired client.
+pub struct SessionRequest {
+    pub cert: Vec<u8>,
+    pub device_name: String,
+    pub peer: SocketAddr,
+    pub trusted: bool,
+    pub request: StartRequest,
+}
+
+/// Client -> session messages; dropping it ends the session.
+pub trait SessionLink: Send {
+    fn send(&self, m: Msg);
+}
+
+pub type StartFuture = Pin<Box<dyn Future<Output = std::result::Result<Box<dyn SessionLink>, (ErrorCode, String)>> + Send>>;
 
 /// Binds the control port: `preferred`, or any free port if that one is taken.
 pub async fn bind(ip: std::net::IpAddr, preferred: u16) -> Result<TcpListener> {
@@ -138,6 +164,24 @@ async fn handle(acceptor: tokio_rustls::TlsAcceptor, stream: tokio::net::TcpStre
                 }
                 None => Msg::Error { code: ErrorCode::BadRequest, message: "pakeConfirm without pakeStart".into() },
             },
+            Msg::Start(request) => {
+                let (paired, trusted) = info.client_status(&cert);
+                if !paired {
+                    write_msg(&mut tls, &Msg::Error { code: ErrorCode::NotPaired, message: "pair this device first".into() }).await?;
+                    break;
+                }
+                tracing::info!("{device_name} ({peer}) wants to stream: cap {}x{}@{}", request.width, request.height, request.fps);
+                let (out_tx, out_rx) = mpsc::unbounded_channel();
+                let req = SessionRequest { cert: cert.clone(), device_name: device_name.clone(), peer, trusted, request };
+                match info.start_session(req, out_tx).await {
+                    Ok(link) => return relay(tls, link, out_rx, &device_name).await,
+                    Err((code, message)) => {
+                        tracing::info!("{device_name}: session refused ({code:?}: {message})");
+                        write_msg(&mut tls, &Msg::Error { code, message }).await?;
+                        break;
+                    }
+                }
+            }
             other => {
                 tracing::debug!("{device_name}: unhandled {other:?}");
                 continue;
@@ -150,6 +194,60 @@ async fn handle(acceptor: tokio_rustls::TlsAcceptor, stream: tokio::net::TcpStre
         }
     }
     Ok(())
+}
+
+/// While a session runs: client messages -> session, session messages -> client. Ends when
+/// either side is done; dropping `link` stops the session.
+async fn relay<S>(tls: S, link: Box<dyn SessionLink>, mut out: mpsc::UnboundedReceiver<Msg>, device: &str) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut rd, mut wr) = tokio::io::split(tls);
+    // Reads run in their own task: read_msg isn't cancel-safe, so it can't sit in select!.
+    let (in_tx, mut incoming) = mpsc::unbounded_channel::<Option<Msg>>();
+    let reader = tokio::spawn(async move {
+        loop {
+            match read_msg(&mut rd).await {
+                Ok(Some(m)) => {
+                    if in_tx.send(Some(m)).is_err() {
+                        break;
+                    }
+                }
+                _ => {
+                    let _ = in_tx.send(None);
+                    break;
+                }
+            }
+        }
+    });
+    let result = loop {
+        tokio::select! {
+            m = incoming.recv() => match m.flatten() {
+                Some(Msg::Stop) => {
+                    link.send(Msg::Stop);
+                    break Ok(());
+                }
+                Some(m) => link.send(m),
+                None => break Ok(()),
+            },
+            m = out.recv() => match m {
+                Some(m) => {
+                    let last = matches!(m, Msg::Ended { .. } | Msg::Error { .. });
+                    if let Err(e) = write_msg(&mut wr, &m).await {
+                        break Err(e);
+                    }
+                    if last {
+                        break Ok(());
+                    }
+                }
+                None => break Ok(()),
+            },
+        }
+    };
+    tracing::info!("{device}: control connection done");
+    reader.abort();
+    drop(link);
+    result
 }
 
 fn closed() -> Msg {

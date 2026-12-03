@@ -2,7 +2,7 @@
 //! handshake, on "disconnect all" from the tray, or when the daemon exits.
 //! Session events drive the tray icon and connect/disconnect notifications.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -10,12 +10,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use aside_proto::clients::ClientStore;
-use aside_proto::ipc::{InputOptions, SessionCmd, SessionEvent, SessionStart};
+use aside_proto::ipc::{AsideStart, InputOptions, SessionCmd, SessionEvent, SessionSpec, SessionStart};
+use aside_proto::v1::msg::{ErrorCode, Msg, StartRequest, StreamChange};
 use aside_proto::settings::SettingsStore;
 use aside_proto::rtsp::StreamState;
 use aside_proto::session::SharedSession;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
+use base64::Engine;
 use tokio::sync::mpsc;
 
 use crate::strings as s;
@@ -25,16 +27,60 @@ pub enum ManagerCmd {
     DisconnectAll,
     /// Settings or a device's "block input" changed: send the running session new options.
     InputChanged,
+    /// An Aside client (paired, approved) asked to stream (docs/protocol-v1.md §5.1).
+    StartAside {
+        id: u64,
+        device: String,
+        cert: Vec<u8>,
+        /// Tablet IP + its video port.
+        client: SocketAddr,
+        request: StartRequest,
+        /// Messages for the tablet's control connection.
+        out: mpsc::UnboundedSender<Msg>,
+    },
+    /// A control message from that client (stream change, options, stop).
+    AsideMsg { id: u64, msg: Msg },
+    /// Its control connection closed.
+    AsideClosed { id: u64 },
     Shutdown,
 }
 
+/// The control connection of the Aside client a session belongs to.
+struct AsideLink {
+    id: u64,
+    out: mpsc::UnboundedSender<Msg>,
+    /// Current parameters and epoch: a stream change starts a new session process with the
+    /// next epoch (rebuilding the encoder inside one process proved unreliable with the NVIDIA
+    /// MFT: hangs and access violations right after the restart).
+    client: SocketAddr,
+    request: StartRequest,
+    epoch: u16,
+}
+
 struct Running {
+    /// Identifies this process's events (a replaced process's late "ended" must be ignored).
+    token: u64,
     child: Child,
     stdin: Option<ChildStdin>,
     device: String,
     /// Client certificate (DER), to look the device up again when its settings change.
     cert: Option<Vec<u8>>,
     input: InputOptions,
+    /// Set for Aside protocol sessions (None = Moonlight).
+    aside: Option<AsideLink>,
+}
+
+impl Running {
+    /// Tells an Aside client its session is over (no-op for Moonlight).
+    fn end(&self, reason: &str) {
+        if let Some(a) = &self.aside {
+            let _ = a.out.send(Msg::Ended { reason: reason.into() });
+        }
+    }
+
+    fn is_aside(&self, id: u64) -> bool {
+        self.aside.as_ref().is_some_and(|a| a.id == id)
+    }
 }
 
 /// Input options for a device: global settings + the device's "block input".
@@ -49,21 +95,67 @@ fn input_options(settings: &SettingsStore, clients: &ClientStore, cert: Option<&
     }
 }
 
-/// Sends new input options to a running session (one JSON line on its stdin).
-async fn push_input(r: &mut Running, input: InputOptions) {
-    let Some(stdin) = r.stdin.as_mut() else { return };
-    let mut line = match serde_json::to_string(&SessionCmd::Input(input.clone())) {
-        Ok(l) => l,
-        Err(_) => return,
-    };
+/// Sends a command to a running session (one JSON line on its stdin).
+async fn send_cmd(r: &mut Running, cmd: &SessionCmd) -> bool {
+    let Some(stdin) = r.stdin.as_mut() else { return false };
+    let Ok(mut line) = serde_json::to_string(cmd) else { return false };
     line.push('\n');
     match stdin.write_all(line.as_bytes()).await.and(stdin.flush().await) {
-        Ok(()) => {
-            tracing::info!("sent new input options to the session of {}", r.device);
-            r.input = input;
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("could not update the session: {e}");
+            false
         }
-        Err(e) => tracing::warn!("could not update the session: {e}"),
     }
+}
+
+/// Sends new input options to a running session.
+async fn push_input(r: &mut Running, input: InputOptions) {
+    if send_cmd(r, &SessionCmd::Input(input.clone())).await {
+        tracing::info!("sent new input options to the session of {}", r.device);
+        r.input = input;
+    }
+}
+
+/// Starts an Aside session process for `link` (its request and epoch) with a fresh key.
+async fn spawn_aside(bind: IpAddr, link: AsideLink, input: InputOptions, device: String, cert: Vec<u8>, events: mpsc::UnboundedSender<(u64, String, SessionEvent)>) -> Result<Running> {
+    // A new key per process: frame numbers (part of the nonce) start over in each one.
+    let key: [u8; 16] = rand::random();
+    let spec = SessionSpec::Aside(AsideStart {
+        client: link.client,
+        bind,
+        request: link.request.clone(),
+        key: base64::engine::general_purpose::STANDARD.encode(key),
+        input,
+        epoch: link.epoch,
+    });
+    spawn(&spec, device, Some(cert), Some(link), events).await
+}
+
+/// Stream change: stops the session process and starts a new one with the changed request and
+/// the next epoch. The tablet's control connection stays; it gets `streamChanged`.
+async fn restart_aside(
+    mut old: Running,
+    change: Option<StreamChange>,
+    bind: IpAddr,
+    events: mpsc::UnboundedSender<(u64, String, SessionEvent)>,
+) -> std::result::Result<Running, (mpsc::UnboundedSender<Msg>, anyhow::Error)> {
+    let mut link = old.aside.take().expect("aside session");
+    if let Some(c) = change {
+        if let Some(w) = c.width { link.request.width = w; }
+        if let Some(h) = c.height { link.request.height = h; }
+        if let Some(f) = c.fps { link.request.fps = f; }
+        if let Some(b) = c.bitrate_kbps { link.request.bitrate_kbps = b; }
+    }
+    link.epoch = link.epoch.wrapping_add(1).max(2);
+    tracing::info!(
+        "stream change: cap {}x{}@{}, {} kbps -> new session process (epoch {})",
+        link.request.width, link.request.height, link.request.fps, link.request.bitrate_kbps, link.epoch
+    );
+    let (device, cert, input) = (old.device.clone(), old.cert.clone().unwrap_or_default(), old.input.clone());
+    let out = link.out.clone();
+    stop(old).await;
+    spawn_aside(bind, link, input, device, cert, events).await.map_err(|e| (out, e))
 }
 
 fn session_exe() -> PathBuf {
@@ -73,7 +165,10 @@ fn session_exe() -> PathBuf {
     std::env::current_exe().map(|p| p.with_file_name("aside-session.exe")).unwrap_or_else(|_| "aside-session.exe".into())
 }
 
-async fn spawn(start: &SessionStart, device: String, cert: Option<Vec<u8>>, events: mpsc::UnboundedSender<(String, SessionEvent)>) -> Result<Running> {
+static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+async fn spawn(spec: &SessionSpec, device: String, cert: Option<Vec<u8>>, aside: Option<AsideLink>, events: mpsc::UnboundedSender<(u64, String, SessionEvent)>) -> Result<Running> {
+    let token = NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let exe = session_exe();
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut child = Command::new(&exe)
@@ -85,7 +180,7 @@ async fn spawn(start: &SessionStart, device: String, cert: Option<Vec<u8>>, even
         .spawn()
         .with_context(|| format!("starting {}", exe.display()))?;
     let mut stdin = child.stdin.take().unwrap();
-    let mut line = serde_json::to_string(start)?;
+    let mut line = serde_json::to_string(spec)?;
     line.push('\n');
     stdin.write_all(line.as_bytes()).await?;
     stdin.flush().await?;
@@ -106,14 +201,18 @@ async fn spawn(start: &SessionStart, device: String, cert: Option<Vec<u8>>, even
         while let Ok(Some(l)) = lines.next_line().await {
             match serde_json::from_str::<SessionEvent>(&l) {
                 Ok(ev) => {
-                    let _ = events.send((dev.clone(), ev));
+                    let _ = events.send((token, dev.clone(), ev));
                 }
                 Err(_) => tracing::debug!("session stdout: {l}"),
             }
         }
     });
     tracing::info!("started session process (pid {:?}) for {device}", child.id());
-    Ok(Running { child, stdin: Some(stdin), device, cert, input: start.input.clone() })
+    let input = match spec {
+        SessionSpec::Gamestream(s) => s.input.clone(),
+        SessionSpec::Aside(s) => s.input.clone(),
+    };
+    Ok(Running { token, child, stdin: Some(stdin), device, cert, input, aside })
 }
 
 /// Asks the session to end (closes its stdin), waits briefly, then kills it.
@@ -152,7 +251,7 @@ pub async fn run(
     tray: Tray,
     mut cmds: mpsc::UnboundedReceiver<ManagerCmd>,
 ) -> Result<()> {
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<(String, SessionEvent)>();
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<(u64, String, SessionEvent)>();
     let mut status = Status { tray, state: TrayState::default() };
     let mut running: Option<Running> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -162,13 +261,91 @@ pub async fn run(
                 Some(ManagerCmd::DisconnectAll) => {
                     if let Some(r) = running.take() {
                         tracing::info!("disconnect requested from tray");
+                        r.end("disconnected on the PC");
                         stop(r).await;
+                    }
+                    continue;
+                }
+                Some(ManagerCmd::StartAside { id, device, cert, client, request, out }) => {
+                    if let Some(r) = running.take() {
+                        tracing::info!("new session from {device}, replacing the running one");
+                        r.end("replaced");
+                        stop(r).await;
+                    }
+                    // Count the tablet as connected right away: the mouse guard lifts now, not
+                    // after the session process and encoder have started (~0.5 s later).
+                    status.set(|s| { s.error = None; if !s.connected.contains(&device) { s.connected.push(device.clone()); } });
+                    // The tablet's native mode must be selectable on the virtual display.
+                    match crate::vdd::ensure_mode(request.width, request.height, request.fps) {
+                        Ok(true) => {
+                            status.notify(&s::s("notify-mode-added"), &s::mode_added(request.width, request.height, request.fps));
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                        }
+                        Ok(false) => {}
+                        Err(e) => tracing::warn!("could not update the virtual display modes: {e:#}"),
+                    }
+                    let mut input = input_options(&settings, &clients, Some(&cert));
+                    input.view_only = request.view_only;
+                    let link = AsideLink { id, out: out.clone(), client, request, epoch: 1 };
+                    match spawn_aside(bind, link, input, device.clone(), cert, ev_tx.clone()).await {
+                        Ok(r) => running = Some(r),
+                        Err(e) => {
+                            tracing::error!("could not start session: {e:#}");
+                            status.set(|s| s.connected.retain(|d| d != &device));
+                            let _ = out.send(Msg::Error { code: ErrorCode::Busy, message: format!("{e:#}") });
+                        }
+                    }
+                    continue;
+                }
+                Some(ManagerCmd::AsideMsg { id, msg }) => {
+                    let Some(r) = running.as_mut().filter(|r| r.is_aside(id)) else { continue };
+                    match msg {
+                        Msg::Stream(change) => {
+                            let old = running.take().unwrap();
+                            match restart_aside(old, Some(change), bind, ev_tx.clone()).await {
+                                Ok(r) => running = Some(r),
+                                Err((out, e)) => {
+                                    tracing::error!("could not restart the session: {e:#}");
+                                    let _ = out.send(Msg::Ended { reason: format!("error: {e:#}") });
+                                }
+                            }
+                        }
+                        Msg::Options { view_only: Some(v), .. } => {
+                            let mut input = r.input.clone();
+                            input.view_only = v;
+                            push_input(r, input).await;
+                        }
+                        Msg::Stop => {
+                            tracing::info!("{} ended the session", r.device);
+                            let r = running.take().unwrap();
+                            let dev = r.device.clone();
+                            stop(r).await;
+                            status.set(|s| s.connected.retain(|d| d != &dev));
+                        }
+                        other => tracing::debug!("ignoring client message {other:?}"),
+                    }
+                    continue;
+                }
+                Some(ManagerCmd::AsideClosed { id }) => {
+                    if running.as_ref().is_some_and(|r| r.is_aside(id)) {
+                        tracing::info!("control connection closed, stopping the session");
+                        let r = running.take().unwrap();
+                        let dev = r.device.clone();
+                        stop(r).await;
+                        status.set(|s| s.connected.retain(|d| d != &dev));
                     }
                     continue;
                 }
                 Some(ManagerCmd::InputChanged) => {
                     if let Some(r) = running.as_mut() {
-                        let input = input_options(&settings, &clients, r.cert.as_deref());
+                        let mut input = input_options(&settings, &clients, r.cert.as_deref());
+                        // The tablet's own view-only switch stays as it set it.
+                        input.view_only = r.input.view_only;
+                        if let Some(a) = &r.aside {
+                            if input.block_input != r.input.block_input {
+                                let _ = a.out.send(Msg::Options { view_only: None, input_blocked: Some(input.block_input) });
+                            }
+                        }
                         if serde_json::to_string(&input).ok() != serde_json::to_string(&r.input).ok() {
                             push_input(r, input).await;
                         }
@@ -183,7 +360,12 @@ pub async fn run(
                 }
             },
             ev = ev_rx.recv() => {
-                if let Some((device, ev)) = ev {
+                if let Some((token, device, ev)) = ev {
+                    // Events of a process that was replaced (stream change) or stopped.
+                    if running.as_ref().is_none_or(|r| r.token != token) {
+                        tracing::debug!("ignoring event of an old session process: {ev:?}");
+                        continue;
+                    }
                     match ev {
                         SessionEvent::ControlConnected { peer } => {
                             tracing::info!("session: control connected ({peer})");
@@ -191,8 +373,38 @@ pub async fn run(
                             status.notify(&s::s("notify-connected"), &device);
                         }
                         SessionEvent::Streaming { description } => tracing::info!("session: streaming {description}"),
+                        SessionEvent::AsideStarted(info) => {
+                            tracing::info!("session: aside stream {}x{}@{} {} (epoch {})", info.width, info.height, info.fps, info.codec, info.epoch);
+                            if let Some(a) = running.as_ref().and_then(|r| r.aside.as_ref()) {
+                                if info.epoch <= 1 {
+                                    let _ = a.out.send(Msg::Started(info));
+                                    status.notify(&s::s("notify-connected"), &device);
+                                } else {
+                                    let _ = a.out.send(Msg::StreamChanged(info));
+                                }
+                            }
+                        }
+                        SessionEvent::AsideStreamChanged(info) => {
+                            if let Some(a) = running.as_ref().and_then(|r| r.aside.as_ref()) {
+                                let _ = a.out.send(Msg::StreamChanged(info));
+                            }
+                        }
+                        SessionEvent::AsideRestart { reason } => {
+                            tracing::info!("session asks for a restart ({reason})");
+                            let old = running.take().unwrap();
+                            match restart_aside(old, None, bind, ev_tx.clone()).await {
+                                Ok(r) => running = Some(r),
+                                Err((out, e)) => {
+                                    tracing::error!("could not restart the session: {e:#}");
+                                    let _ = out.send(Msg::Ended { reason: format!("error: {e:#}") });
+                                }
+                            }
+                        }
                         SessionEvent::Ended { reason } => {
                             tracing::info!("session: ended ({reason})");
+                            if let Some(r) = running.as_ref().filter(|r| r.device == device) {
+                                r.end(&reason);
+                            }
                             if reason.starts_with("error") {
                                 status.set(|s| { s.connected.retain(|d| d != &device); s.error = Some(reason.clone()); });
                                 status.notify(&s::s("notify-session-failed"), &reason);
@@ -213,6 +425,13 @@ pub async fn run(
             if let Ok(Some(st)) = r.child.try_wait() {
                 tracing::info!("session process finished ({st})");
                 let dev = r.device.clone();
+                // Died without a proper "ended" (crash): an "error" reason makes the tablet
+                // start the session again instead of giving up.
+                if st.success() {
+                    r.end("session ended");
+                } else {
+                    r.end(&format!("error: session process exited ({st})"));
+                }
                 running = None;
                 // In case it died without an Ended event.
                 if status.state.connected.contains(&dev) {
@@ -222,9 +441,9 @@ pub async fn run(
         }
 
         let current = launch.lock().unwrap().clone();
-        // /cancel: the launch session is gone -> stop streaming.
+        // /cancel: the launch session is gone -> stop streaming (Moonlight sessions only).
         if current.is_none() {
-            if let Some(r) = running.take() {
+            if let Some(r) = running.take_if(|r| r.aside.is_none()) {
                 tracing::info!("launch cancelled, stopping session");
                 stop(r).await;
             }
@@ -242,6 +461,7 @@ pub async fn run(
         };
         if let Some(r) = running.take() {
             tracing::info!("new handshake while a session is running, replacing it");
+            r.end("replaced");
             stop(r).await;
         }
         let launch = current.unwrap();
@@ -260,8 +480,8 @@ pub async fn run(
         let device = paired.as_ref().map(|c| c.name.clone()).unwrap_or_else(|| launch.client_ip.to_string());
         let cert = launch.client_cert_der.clone();
         let input = input_options(&settings, &clients, cert.as_deref());
-        let start = SessionStart { launch, stream, bind, input };
-        match spawn(&start, device, cert, ev_tx.clone()).await {
+        let spec = SessionSpec::Gamestream(SessionStart { launch, stream, bind, input });
+        match spawn(&spec, device, cert, None, ev_tx.clone()).await {
             Ok(r) => running = Some(r),
             Err(e) => {
                 tracing::error!("could not start session: {e:#}");

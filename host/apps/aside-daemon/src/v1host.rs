@@ -2,13 +2,19 @@
 //! "add device" pairing window (QR code + 6-digit code) shown by the settings app.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use aside_proto::clients::{ClientStore, PairedClient};
+use aside_proto::nvhttp::Approval;
+use aside_proto::v1::msg::{ErrorCode, Msg};
 use aside_proto::v1::pairing::{PairingWindow, QrPayload};
+use aside_proto::v1::server::{SessionLink, SessionRequest, StartFuture};
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::sessions::ManagerCmd;
 
 use crate::strings as s;
 use crate::tray::{Tray, TrayCmd};
@@ -23,6 +29,26 @@ pub struct V1Host {
     window: Mutex<Option<PairingWindow>>,
     /// Name and time (unix s) of the last device paired over the Aside protocol.
     last_paired: Mutex<Option<(String, u64)>>,
+    sessions: UnboundedSender<ManagerCmd>,
+    next_session: AtomicU64,
+}
+
+/// A running session's end of the control connection.
+struct Link {
+    id: u64,
+    sessions: UnboundedSender<ManagerCmd>,
+}
+
+impl SessionLink for Link {
+    fn send(&self, msg: Msg) {
+        let _ = self.sessions.send(ManagerCmd::AsideMsg { id: self.id, msg });
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        let _ = self.sessions.send(ManagerCmd::AsideClosed { id: self.id });
+    }
 }
 
 /// What the settings app shows while pairing is open.
@@ -53,8 +79,19 @@ fn lan_addrs() -> Vec<IpAddr> {
 }
 
 impl V1Host {
-    pub fn new(id: String, name: String, fingerprint: String, clients: Arc<ClientStore>, tray: Tray) -> Self {
-        Self { id, name, fingerprint, port: AtomicU16::new(0), clients, tray, window: Mutex::new(None), last_paired: Mutex::new(None) }
+    pub fn new(id: String, name: String, fingerprint: String, clients: Arc<ClientStore>, tray: Tray, sessions: UnboundedSender<ManagerCmd>) -> Self {
+        Self {
+            id,
+            name,
+            fingerprint,
+            port: AtomicU16::new(0),
+            clients,
+            tray,
+            window: Mutex::new(None),
+            last_paired: Mutex::new(None),
+            sessions,
+            next_session: AtomicU64::new(1),
+        }
     }
 
     /// Opens (or renews) the pairing window.
@@ -118,6 +155,31 @@ impl aside_proto::v1::server::HostInfo for V1Host {
     fn pairing(&self) -> &Mutex<Option<PairingWindow>> {
         &self.window
     }
+    fn start_session(&self, req: SessionRequest, out: UnboundedSender<Msg>) -> StartFuture {
+        let (tray, clients, sessions) = (self.tray.clone(), self.clients.clone(), self.sessions.clone());
+        let id = self.next_session.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async move {
+            // Untrusted devices need an OK on the PC every time (design §11.2).
+            if !req.trusted {
+                tracing::info!("untrusted device {} ({}) wants to connect", req.device_name, req.peer.ip());
+                match tray.ask_connect(req.device_name.clone(), req.peer.ip().to_string()).await {
+                    Approval::Deny => return Err((ErrorCode::Denied, "refused on the PC".to_string())),
+                    Approval::AllowOnce => {}
+                    Approval::AllowAndTrust => {
+                        let hex = hex::encode(&req.cert);
+                        let _ = clients.set_trusted(&hex, true);
+                    }
+                }
+            }
+            let device = clients.is_paired_cert(&req.cert).map(|c| c.name).unwrap_or(req.device_name);
+            let client = SocketAddr::new(req.peer.ip(), req.request.udp_port);
+            sessions
+                .send(ManagerCmd::StartAside { id, device, cert: req.cert, client, request: req.request, out })
+                .map_err(|_| (ErrorCode::Busy, "host is shutting down".to_string()))?;
+            Ok(Box::new(Link { id, sessions }) as Box<dyn SessionLink>)
+        })
+    }
+
     fn add_paired(&self, cert_der: &[u8], device_id: &str, device_name: &str, peer: SocketAddr) -> Result<bool> {
         let cert_pem = format!(
             "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",

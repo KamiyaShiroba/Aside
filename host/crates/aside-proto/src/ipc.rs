@@ -1,13 +1,45 @@
 //! Messages between `aside-daemon` and an `aside-session` process.
-//! daemon -> session: one JSON line on stdin (`SessionStart`); closing stdin asks the session to end.
+//! daemon -> session: one JSON line on stdin (`SessionSpec`), then `SessionCmd` lines; closing
+//! stdin asks the session to end.
 //! session -> daemon: JSON lines on stdout (`SessionEvent`). Logs go to stderr.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
 use crate::rtsp::StreamConfig;
 use crate::session::LaunchSession;
+
+/// First stdin line: which kind of session to run.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum SessionSpec {
+    /// Moonlight-compatible session (dev only): RTSP-negotiated, ENet control.
+    Gamestream(SessionStart),
+    /// Aside protocol v1 session (docs/protocol-v1.md §5).
+    Aside(AsideStart),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AsideStart {
+    /// The tablet's IP (from the control connection) and its video port.
+    pub client: SocketAddr,
+    /// Address to bind the session's UDP port on.
+    pub bind: IpAddr,
+    pub request: crate::v1::msg::StartRequest,
+    /// AES-128 session key, base64.
+    pub key: String,
+    #[serde(default)]
+    pub input: InputOptions,
+    /// Stream epoch this process sends (1 for a new session; a stream change starts a new
+    /// process with the next one).
+    #[serde(default = "first_epoch")]
+    pub epoch: u16,
+}
+
+fn first_epoch() -> u16 {
+    1
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionStart {
@@ -45,6 +77,8 @@ impl InputOptions {
 pub enum SessionCmd {
     /// New input options; apply now.
     Input(InputOptions),
+    /// Aside session: new stream parameters (missing fields stay).
+    Stream(crate::v1::msg::StreamChange),
 }
 
 impl Default for InputOptions {
@@ -58,6 +92,13 @@ impl Default for InputOptions {
 pub enum SessionEvent {
     ControlConnected { peer: String },
     Streaming { description: String },
+    /// Aside session running with these parameters (forwarded to the tablet as `started`).
+    AsideStarted(crate::v1::msg::StreamInfo),
+    /// Aside session parameters changed (forwarded as `streamChanged`).
+    AsideStreamChanged(crate::v1::msg::StreamInfo),
+    /// The session needs a fresh process (e.g. the virtual display changed mode); it exits
+    /// after sending this and the daemon starts the next epoch.
+    AsideRestart { reason: String },
     Ended { reason: String },
 }
 

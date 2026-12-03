@@ -6,6 +6,7 @@ pub mod client;
 pub mod discovery;
 pub mod frame;
 pub mod identity;
+pub mod media;
 pub mod msg;
 pub mod pairing;
 pub mod server;

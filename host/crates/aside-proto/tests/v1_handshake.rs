@@ -7,9 +7,9 @@ use aside_proto::identity::{pem_to_der, Identity};
 use aside_proto::v1::client::{connect, pair_code, pair_qr, probe, HelloInfo, PairError};
 use aside_proto::v1::frame::{read_msg, write_msg};
 use aside_proto::v1::identity::ClientIdentity;
-use aside_proto::v1::msg::{ErrorCode, Msg};
+use aside_proto::v1::msg::{ErrorCode, Msg, StartRequest, StreamChange, StreamInfo};
 use aside_proto::v1::pairing::{PairingWindow, MAX_CODE_ATTEMPTS};
-use aside_proto::v1::server::{serve, HostInfo};
+use aside_proto::v1::server::{serve, HostInfo, SessionLink, SessionRequest, StartFuture};
 use aside_proto::v1::{fingerprint, tls};
 use rsa::pkcs8::EncodePrivateKey;
 
@@ -17,6 +17,28 @@ struct TestHost {
     fp: String,
     paired_cert: Mutex<Option<Vec<u8>>>,
     window: Mutex<Option<PairingWindow>>,
+    /// Messages the session received from the client; `None` once the link was dropped.
+    session_log: Arc<Mutex<Vec<Option<Msg>>>>,
+}
+
+/// Fake session: records what the client sends; holds the outgoing channel like the daemon's
+/// session manager does (dropping it would end the connection).
+struct TestLink(Arc<Mutex<Vec<Option<Msg>>>>, #[allow(dead_code)] tokio::sync::mpsc::UnboundedSender<Msg>);
+
+impl SessionLink for TestLink {
+    fn send(&self, m: Msg) {
+        self.0.lock().unwrap().push(Some(m));
+    }
+}
+
+impl Drop for TestLink {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().push(None);
+    }
+}
+
+fn info(epoch: u16) -> StreamInfo {
+    StreamInfo { width: 1600, height: 1000, fps: 60, bitrate_kbps: 20000, codec: "hevc".into(), udp_port: 47160, key: "AAAAAAAAAAAAAAAAAAAAAA==".into(), epoch }
 }
 
 impl HostInfo for TestHost {
@@ -43,6 +65,18 @@ impl HostInfo for TestHost {
         *self.paired_cert.lock().unwrap() = Some(cert_der.to_vec());
         Ok(true)
     }
+    fn start_session(&self, req: SessionRequest, out: tokio::sync::mpsc::UnboundedSender<Msg>) -> StartFuture {
+        let log = self.session_log.clone();
+        Box::pin(async move {
+            if req.request.width == 0 {
+                return Err((ErrorCode::Denied, "no".to_string()));
+            }
+            out.send(Msg::Started(info(1))).unwrap();
+            // A host-side stream change, as after a display mode change.
+            out.send(Msg::StreamChanged(info(2))).unwrap();
+            Ok(Box::new(TestLink(log, out)) as Box<dyn SessionLink>)
+        })
+    }
 }
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -59,7 +93,7 @@ async fn start_host() -> (SocketAddr, String, Arc<TestHost>) {
     let cfg = tls::server_config(cert, key).unwrap();
     let listener = aside_proto::v1::server::bind([127, 0, 0, 1].into(), 0).await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let info = Arc::new(TestHost { fp: fp.clone(), paired_cert: Default::default(), window: Default::default() });
+    let info = Arc::new(TestHost { fp: fp.clone(), paired_cert: Default::default(), window: Default::default(), session_log: Default::default() });
     tokio::spawn(serve(listener, cfg, info.clone()));
     (addr, fp, info)
 }
@@ -149,4 +183,36 @@ async fn pairing_qr_and_code() {
     }
     let (mut s, _) = connect(addr, &fp, &client, &hello()).await.unwrap();
     assert!(matches!(pair_code(&mut s, &code, &cfp, &fp).await, Err(PairError::Closed)));
+}
+
+#[tokio::test]
+async fn session_start_relay_and_stop() {
+    let (addr, fp, host) = start_host().await;
+    let client = ClientIdentity::load_or_create(&temp_dir("client")).unwrap();
+    let req = StartRequest { width: 1600, height: 1000, fps: 60, bitrate_kbps: 20000, codecs: vec!["hevc".into()], udp_port: 5000, view_only: false };
+
+    // Not paired: refused.
+    let (mut tls, _) = connect(addr, &fp, &client, &hello()).await.unwrap();
+    write_msg(&mut tls, &Msg::Start(req.clone())).await.unwrap();
+    assert!(matches!(read_msg(&mut tls).await.unwrap(), Some(Msg::Error { code: ErrorCode::NotPaired, .. })));
+
+    *host.paired_cert.lock().unwrap() = Some(client.cert_der.clone());
+    // Refused by the host (stands in for "denied on the PC").
+    let (mut tls, _) = connect(addr, &fp, &client, &hello()).await.unwrap();
+    write_msg(&mut tls, &Msg::Start(StartRequest { width: 0, ..req.clone() })).await.unwrap();
+    assert!(matches!(read_msg(&mut tls).await.unwrap(), Some(Msg::Error { code: ErrorCode::Denied, .. })));
+
+    // Running session: host messages reach the client, client messages reach the session.
+    let (mut tls, _) = connect(addr, &fp, &client, &hello()).await.unwrap();
+    write_msg(&mut tls, &Msg::Start(req)).await.unwrap();
+    assert_eq!(read_msg(&mut tls).await.unwrap(), Some(Msg::Started(info(1))));
+    assert_eq!(read_msg(&mut tls).await.unwrap(), Some(Msg::StreamChanged(info(2))));
+    let change = Msg::Stream(StreamChange { fps: Some(120), ..Default::default() });
+    write_msg(&mut tls, &change).await.unwrap();
+    write_msg(&mut tls, &Msg::Stop).await.unwrap();
+    // The host closes the connection after `stop`.
+    assert_eq!(read_msg(&mut tls).await.ok().flatten(), None);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let log = host.session_log.lock().unwrap().clone();
+    assert_eq!(log, vec![Some(change), Some(Msg::Stop), None], "change, stop, then the link is dropped");
 }

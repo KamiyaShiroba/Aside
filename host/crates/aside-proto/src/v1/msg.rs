@@ -47,6 +47,25 @@ pub enum Msg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mac: Option<String>,
     },
+    /// Client -> host: start streaming (§5.1).
+    Start(StartRequest),
+    /// Host -> client: the session is running.
+    Started(StreamInfo),
+    /// Client -> host: change stream parameters mid-session (§5.4); missing fields stay.
+    Stream(StreamChange),
+    /// Host -> client: new parameters in effect; video with `epoch` starts at a keyframe.
+    StreamChanged(StreamInfo),
+    /// Either side: input options changed (§5.4).
+    Options {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view_only: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_blocked: Option<bool>,
+    },
+    /// Client -> host: end the session.
+    Stop,
+    /// Host -> client: the session ended (the connection closes afterwards).
+    Ended { reason: String },
     /// Either side; the sender closes the connection afterwards.
     Error { code: ErrorCode, message: String },
 }
@@ -61,6 +80,54 @@ pub enum ErrorCode {
     BadSecret,
     BadCode,
     PairingClosed,
+    /// The user refused the connection on the PC.
+    Denied,
+    UnsupportedCodec,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartRequest {
+    /// Receive cap (normally the tablet's native resolution).
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    /// Hardware decoders, preferred first: "hevc", "h264", "av1".
+    pub codecs: Vec<String>,
+    /// Client's local UDP port for video.
+    pub udp_port: u16,
+    #[serde(default)]
+    pub view_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamInfo {
+    /// Encoded size.
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub codec: String,
+    /// Host session's UDP port (feedback goes there).
+    pub udp_port: u16,
+    /// AES-128-GCM session key, base64.
+    pub key: String,
+    pub epoch: u16,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamChange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_kbps: Option<u32>,
 }
 
 #[cfg(test)]
@@ -74,5 +141,12 @@ mod tests {
         assert_eq!(s, r#"{"t":"hello","proto":1,"app":"0.1.0","deviceId":"d","deviceName":"Pad","caps":[]}"#);
         let e: Msg = serde_json::from_str(r#"{"t":"error","code":"protoUnsupported","message":"x"}"#).unwrap();
         assert_eq!(e, Msg::Error { code: ErrorCode::ProtoUnsupported, message: "x".into() });
+        let st = Msg::Start(StartRequest { width: 3200, height: 2136, fps: 120, bitrate_kbps: 60000, codecs: vec!["hevc".into()], udp_port: 5000, view_only: false });
+        let s = serde_json::to_string(&st).unwrap();
+        assert!(s.starts_with(r#"{"t":"start","width":3200"#), "{s}");
+        assert_eq!(serde_json::from_str::<Msg>(&s).unwrap(), st);
+        assert_eq!(serde_json::to_string(&Msg::Stop).unwrap(), r#"{"t":"stop"}"#);
+        let c: Msg = serde_json::from_str(r#"{"t":"stream","fps":60}"#).unwrap();
+        assert_eq!(c, Msg::Stream(StreamChange { fps: Some(60), ..Default::default() }));
     }
 }

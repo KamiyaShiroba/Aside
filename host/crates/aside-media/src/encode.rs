@@ -77,6 +77,15 @@ pub fn hevc_main_tier_level(w: u32, h: u32, fps: u32, kbps: u32) -> u32 {
         .unwrap_or(186)
 }
 
+/// Encoder quality/speed trade-off (CODECAPI_AVEncCommonQualityVsSpeed, 0 = fastest; NVIDIA
+/// default 33). 0 halves NVENC time at 3200x2136 (p50 9.6 -> 4.6 ms, 2026-12-03); the static-
+/// picture refinement makes up for the quality. `ASIDE_ENC_SPEED` overrides; None
+/// leaves the encoder's default.
+pub const QUALITY_VS_SPEED: Option<u32> = Some(0);
+
+/// Long-term reference slots used for loss recovery.
+pub const LTR_SLOTS: u32 = 2;
+
 /// Default VBV size in frames (Sunshine uses a 1-frame VBV for low latency).
 pub const VBV_FRAMES: u32 = 2;
 /// Max QP while refining a static picture (lower = sharper; HEVC range 0..51).
@@ -158,6 +167,9 @@ pub struct Encoder {
     boost_logged: bool,
     provides_samples: bool,
     out_buf_size: u32,
+    /// Long-term reference frames available (loss recovery without a keyframe).
+    pub ltr: bool,
+    ltr_info_logged: std::cell::Cell<bool>,
     _manager: IMFDXGIDeviceManager,
     pub settings_applied: Vec<String>,
 }
@@ -200,6 +212,7 @@ impl Encoder {
 
             // Codec settings: low latency, CBR, no B-frames, long GOP.
             let mut applied = Vec::new();
+            let mut ltr = false;
             if let Ok(api) = transform.cast::<ICodecAPI>() {
                 let mut set = |key: &GUID, v: VARIANT, label: &str| {
                     let ok = api.SetValue(key, &v).is_ok();
@@ -220,6 +233,19 @@ impl Encoder {
                 let vbv_frames: u32 = std::env::var("ASIDE_VBV_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(VBV_FRAMES);
                 set(&CODECAPI_AVEncCommonBufferSize, var_u32(bitrate_bps / fps.max(1) * vbv_frames), "VBV");
                 set(&CODECAPI_AVEncCommonMaxBitRate, var_u32(bitrate_bps), "MaxBitRate");
+                // 0 = fastest .. 100 = best quality; the NVIDIA MFT defaults to 33.
+                if let Some(q) = std::env::var("ASIDE_ENC_SPEED").ok().and_then(|v| v.parse::<u32>().ok()).or(QUALITY_VS_SPEED) {
+                    set(&CODECAPI_AVEncCommonQualityVsSpeed, var_u32(q.min(100)), "QualityVsSpeed");
+                }
+                // Long-term references: LTR_SLOTS frames, trust mode 1 (the encoder may use a
+                // marked frame once told to with UseLTRFrame). Must be set before streaming.
+                // Off by default: on the NVIDIA MFT a "recovery" frame still referenced recent
+                // frames the receiver had dropped (smearing on the tablet, 2026-12-03); a correct
+                // version needs the native NVENC API (NvEncInvalidateRefFrames). ASIDE_LTR=1 on.
+                if std::env::var("ASIDE_LTR").map(|v| v == "1").unwrap_or(false) {
+                    ltr = api.SetValue(&CODECAPI_AVEncVideoLTRBufferControl, &var_u32((1 << 16) | LTR_SLOTS)).is_ok();
+                    applied.push(format!("LTR={}", if ltr { "ok" } else { "unsupported" }));
+                }
             } else {
                 applied.push("ICodecAPI unavailable".into());
             }
@@ -283,6 +309,8 @@ impl Encoder {
                 boost_logged: false,
                 provides_samples,
                 out_buf_size: info.cbSize.max(4 * 1024 * 1024),
+                ltr,
+                ltr_info_logged: std::cell::Cell::new(false),
                 _manager: manager,
                 settings_applied: applied,
             })
@@ -332,6 +360,52 @@ impl Encoder {
         };
         self.boosted = on;
         ok
+    }
+
+    /// Which optional encoder controls this MFT implements (diagnostics).
+    pub fn capabilities(&self) -> Vec<(&'static str, bool, String)> {
+        let Some(api) = &self.codec_api else { return vec![] };
+        let keys: [(&str, &GUID); 7] = [
+            ("LTRBufferControl", &CODECAPI_AVEncVideoLTRBufferControl),
+            ("MarkLTRFrame", &CODECAPI_AVEncVideoMarkLTRFrame),
+            ("UseLTRFrame", &CODECAPI_AVEncVideoUseLTRFrame),
+            ("QualityVsSpeed", &CODECAPI_AVEncCommonQualityVsSpeed),
+            ("MaxNumRefFrame", &CODECAPI_AVEncVideoMaxNumRefFrame),
+            ("IntraRefreshMode", &CODECAPI_AVEncVideoTemporalLayerCount),
+            ("ContentType", &CODECAPI_AVEncVideoContentType),
+        ];
+        keys.iter()
+            .map(|(name, key)| unsafe {
+                let key: *const GUID = *key;
+                let supported = api.IsSupported(key).is_ok();
+                let value = match api.GetValue(key) {
+                    Ok(v) => {
+                        let inner = &*v.Anonymous.Anonymous;
+                        format!("vt={} ulVal={}", inner.vt.0, inner.Anonymous.ulVal)
+                    }
+                    Err(e) => format!("({})", e.code()),
+                };
+                (*name, supported, value)
+            })
+            .collect()
+    }
+
+    /// Store the next input frame in long-term reference slot `slot`.
+    pub fn mark_ltr(&self, slot: u32) -> bool {
+        match &self.codec_api {
+            Some(api) if self.ltr => unsafe { api.SetValue(&CODECAPI_AVEncVideoMarkLTRFrame, &var_u32(slot)).is_ok() },
+            _ => false,
+        }
+    }
+
+    /// Encode the next input frame from long-term reference `slot` only (constraint mode 1:
+    /// later frames don't reach back past it either). The receiver's picture is then valid
+    /// again as long as it has that reference frame.
+    pub fn use_ltr(&self, slot: u32) -> bool {
+        match &self.codec_api {
+            Some(api) if self.ltr => unsafe { api.SetValue(&CODECAPI_AVEncVideoUseLTRFrame, &var_u32((1 << 16) | (1 << slot))).is_ok() },
+            _ => false,
+        }
     }
 
     /// Make the next input frame an IDR / keyframe.
@@ -386,6 +460,12 @@ impl Encoder {
             let Some(sample) = sample else { return Ok(None) };
             let sample_time = sample.GetSampleTime().unwrap_or(-1);
             let keyframe = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
+            if self.ltr && !self.ltr_info_logged.get() {
+                if let Ok(v) = sample.GetUINT32(&MFSampleExtension_LongTermReferenceFrameInfo) {
+                    tracing::info!("encoder reports long-term reference info {v:#010x}");
+                    self.ltr_info_logged.set(true);
+                }
+            }
             let buf = sample.ConvertToContiguousBuffer()?;
             let mut p = std::ptr::null_mut();
             let mut len = 0u32;

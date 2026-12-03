@@ -16,6 +16,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -38,12 +39,18 @@ private enum class Tab(val label: Int, val icon: ImageVector) {
 fun AsideApp() {
     var tab by rememberSaveable { mutableStateOf(Tab.Computers) }
     var pairing by rememberSaveable { mutableStateOf(false) }
+    // Host being streamed (full screen while set).
+    var streaming by remember { mutableStateOf<dev.aside.client.DiscoveredHost?>(null) }
     val context = LocalContext.current
     val lan = rememberLocalNetworkPermission()
     // Discovery runs for the whole app (list and pairing screen share it) once allowed.
     val hosts = if (lan.allowed) rememberDiscoveredHosts() else emptyList()
     val pairedMsg = stringResource(R.string.pair_done, "%s")
 
+    streaming?.let { h ->
+        StreamScreen(h, onExit = { streaming = null })
+        return
+    }
     if (pairing) {
         PairScreen(hosts) { name ->
             pairing = false
@@ -74,7 +81,7 @@ fun AsideApp() {
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             when (tab) {
-                Tab.Computers -> ComputersScreen(hosts, lan, onAdd = { pairing = true })
+                Tab.Computers -> ComputersScreen(hosts, lan, onAdd = { pairing = true }, onConnect = { streaming = it })
                 Tab.Settings -> SettingsScreen()
             }
         }

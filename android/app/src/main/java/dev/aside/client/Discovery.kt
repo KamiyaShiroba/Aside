@@ -39,6 +39,18 @@ object HostPrefs {
     /** Only watch this PC: touch, pen and keyboard are not sent. */
     fun viewOnly(context: Context, id: String) = prefs(context).getBoolean("viewOnly:$id", false)
     fun setViewOnly(context: Context, id: String, on: Boolean) = prefs(context).edit().putBoolean("viewOnly:$id", on).apply()
+
+    /** Receive resolution as a percentage of the tablet's native size (100, 75, 50). */
+    fun scale(context: Context, id: String) = prefs(context).getInt("scale:$id", 100)
+    fun setScale(context: Context, id: String, v: Int) = prefs(context).edit().putInt("scale:$id", v).apply()
+
+    /** Frame-rate cap; 0 = the tablet's highest refresh rate. */
+    fun fps(context: Context, id: String) = prefs(context).getInt("fps:$id", 0)
+    fun setFps(context: Context, id: String, v: Int) = prefs(context).edit().putInt("fps:$id", v).apply()
+
+    /** Bitrate in kbps; 0 = automatic. */
+    fun bitrate(context: Context, id: String) = prefs(context).getInt("bitrate:$id", 0)
+    fun setBitrate(context: Context, id: String, v: Int) = prefs(context).edit().putInt("bitrate:$id", v).apply()
 }
 
 /** Result of a pairing attempt (aside-client pair::PairResult). */

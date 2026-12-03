@@ -28,6 +28,8 @@ import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.DesktopWindows
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
+import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -96,7 +98,7 @@ private val MaxContentWidth = 1040.dp
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ComputersScreen(hosts: List<DiscoveredHost>, lan: LocalNetworkPermission, onAdd: () -> Unit) {
+fun ComputersScreen(hosts: List<DiscoveredHost>, lan: LocalNetworkPermission, onAdd: () -> Unit, onConnect: (DiscoveredHost) -> Unit) {
     val context = LocalContext.current
     var codeFor by remember { mutableStateOf<DiscoveredHost?>(null) }
     var forget by remember { mutableStateOf<Computer?>(null) }
@@ -114,7 +116,8 @@ fun ComputersScreen(hosts: List<DiscoveredHost>, lan: LocalNetworkPermission, on
 
     val onCard: (Computer) -> Unit = { c ->
         when {
-            !c.online || (c.state == ComputerState.Ready && c.paired) -> details = c.id
+            c.state == ComputerState.Ready && c.paired -> onConnect(c.host)
+            !c.online -> details = c.id
             c.state == ComputerState.Ready || c.state == ComputerState.CertChanged || c.state == ComputerState.UnpairedByHost -> codeFor = c.host
             else -> {}
         }
@@ -154,8 +157,9 @@ fun ComputersScreen(hosts: List<DiscoveredHost>, lan: LocalNetworkPermission, on
             } else if (online.isEmpty()) {
                 item { EmptyState() }
             }
-            group("online", onlineTitle, online, onlineOpen, onCard) { onlineOpen = !onlineOpen }
-            group("offline", offlineTitle, offline, offlineOpen, onCard) { offlineOpen = !offlineOpen }
+            val onMore: (Computer) -> Unit = { details = it.id }
+            group("online", onlineTitle, online, onlineOpen, onCard, onMore) { onlineOpen = !onlineOpen }
+            group("offline", offlineTitle, offline, offlineOpen, onCard, onMore) { offlineOpen = !offlineOpen }
         }
     }
 
@@ -206,10 +210,6 @@ private fun HostDialog(c: Computer, onDismiss: () -> Unit, onForget: () -> Unit)
                         onCheckedChange = { viewOnly = it; HostPrefs.setViewOnly(context, c.id, it) },
                     )
                 }
-                if (c.online) {
-                    Spacer(Modifier.height(16.dp))
-                    Text(stringResource(R.string.computers_connect_soon), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
-                }
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.host_done)) } },
@@ -219,11 +219,11 @@ private fun HostDialog(c: Computer, onDismiss: () -> Unit, onForget: () -> Unit)
     )
 }
 
-private fun LazyListScope.group(key: String, title: String, items: List<Computer>, open: Boolean, onCard: (Computer) -> Unit, toggle: () -> Unit) {
+private fun LazyListScope.group(key: String, title: String, items: List<Computer>, open: Boolean, onCard: (Computer) -> Unit, onMore: (Computer) -> Unit, toggle: () -> Unit) {
     if (items.isEmpty()) return
     item(key = "header-$key") { GroupHeader(title, open, toggle) }
     if (open) {
-        items(items, key = { "$key-${it.id}" }) { ComputerCard(it) { onCard(it) } }
+        items(items, key = { "$key-${it.id}" }) { ComputerCard(it, onMore = { onMore(it) }) { onCard(it) } }
     }
 }
 
@@ -246,7 +246,7 @@ private fun GroupHeader(title: String, open: Boolean, toggle: () -> Unit) {
 }
 
 @Composable
-private fun ComputerCard(c: Computer, onClick: () -> Unit) {
+private fun ComputerCard(c: Computer, onMore: () -> Unit, onClick: () -> Unit) {
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surface,
@@ -283,12 +283,19 @@ private fun ComputerCard(c: Computer, onClick: () -> Unit) {
                     )
                 }
             }
-            Icon(
-                Icons.AutoMirrored.Outlined.KeyboardArrowRight,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(end = 18.dp),
-            )
+            // Paired PCs: "⋮" opens this tablet's settings for it; others just show a chevron.
+            if (c.host.known || c.paired) {
+                IconButton(onClick = onMore, modifier = Modifier.padding(end = 8.dp)) {
+                    Icon(Icons.Outlined.MoreVert, contentDescription = stringResource(R.string.computers_more), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            } else {
+                Icon(
+                    Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(end = 18.dp),
+                )
+            }
         }
     }
 }

@@ -167,14 +167,14 @@ fn start(cfg: &StreamConfig, peer: SocketAddr, sock: Arc<UdpSocket>) -> anyhow::
     Ok((pipeline, sender))
 }
 
-const DEFAULT_PACE_MBPS: f64 = 800.0;
-const SEND_BUFFER: usize = 4 * 1024 * 1024;
+pub const DEFAULT_PACE_MBPS: f64 = 800.0;
+pub const SEND_BUFFER: usize = 4 * 1024 * 1024;
 /// Packets sent back-to-back before checking the pace (~45 KB).
 const PACE_BATCH: usize = 32;
 
 /// Sends one frame's datagrams, spreading them so the average rate stays at `mbps`.
 /// Returns the number of bytes sent.
-fn send_paced(s: &socket2::SockRef, dest: &socket2::SockAddr, pkts: &[Vec<u8>], mbps: f64) -> usize {
+pub fn send_paced(s: &socket2::SockRef, dest: &socket2::SockAddr, pkts: &[Vec<u8>], mbps: f64) -> usize {
     let start = Instant::now();
     let bytes_per_sec = mbps * 1e6 / 8.0;
     let mut sent = 0usize;
