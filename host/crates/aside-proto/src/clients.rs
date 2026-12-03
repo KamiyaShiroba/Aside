@@ -6,14 +6,29 @@ use std::sync::Mutex;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PairedClient {
     pub name: String,
     pub unique_id: String,
     pub cert_pem: String,
-    /// DER of the client certificate, hex (used to match TLS client certs).
+    /// DER of the client certificate, hex (used to match TLS client certs; also the client's id).
     pub cert_der_hex: String,
     pub paired_at: String,
+    /// Trusted devices connect without asking (design §11.2). Pairing happens in person
+    /// (PIN / QR), so new pairings are trusted; the user can revoke it later.
+    #[serde(default = "default_true")]
+    pub trusted: bool,
+}
+
+impl PairedClient {
+    /// Short stable id for menus and logs.
+    pub fn short_id(&self) -> String {
+        crate::pairing::sha256(&[self.cert_der_hex.as_bytes()]).iter().take(4).map(|b| format!("{b:02x}")).collect()
+    }
 }
 
 pub struct ClientStore {
@@ -56,7 +71,46 @@ impl ClientStore {
         Ok(n)
     }
 
+    /// Removes a pairing (the device must pair again).
+    pub fn unpair(&self, cert_der_hex: &str) -> Result<bool> {
+        let mut v = self.clients.lock().unwrap();
+        let before = v.len();
+        v.retain(|c| c.cert_der_hex != cert_der_hex);
+        let removed = v.len() != before;
+        self.save(&v)?;
+        Ok(removed)
+    }
+
+    pub fn set_trusted(&self, cert_der_hex: &str, trusted: bool) -> Result<bool> {
+        let mut v = self.clients.lock().unwrap();
+        let Some(c) = v.iter_mut().find(|c| c.cert_der_hex == cert_der_hex) else { return Ok(false) };
+        c.trusted = trusted;
+        self.save(&v)?;
+        Ok(true)
+    }
+
     pub fn list(&self) -> Vec<PairedClient> {
         self.clients.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_files_default_to_trusted_and_trust_can_change() {
+        let dir = std::env::temp_dir().join(format!("aside-clients-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("paired.json");
+        // A file written before the `trusted` field existed.
+        std::fs::write(&p, r#"[{"name":"roth@1.2.3.4","unique_id":"0123456789ABCDEF","cert_pem":"x","cert_der_hex":"abcd","paired_at":"t"}]"#).unwrap();
+        let s = ClientStore::load(p.clone()).unwrap();
+        assert!(s.list()[0].trusted);
+        assert!(s.set_trusted("abcd", false).unwrap());
+        let s2 = ClientStore::load(p.clone()).unwrap();
+        assert!(!s2.list()[0].trusted, "persisted");
+        assert!(s2.unpair("abcd").unwrap());
+        assert!(ClientStore::load(p).unwrap().list().is_empty());
     }
 }

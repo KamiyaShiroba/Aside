@@ -138,6 +138,39 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
     let (mgr_tx, mgr_rx) = mpsc::unbounded_channel::<ManagerCmd>();
     let mut manager = tokio::spawn(sessions::run(nv.stream.clone(), state.clone(), bind, clients.clone(), tray.clone(), mgr_rx));
 
+    // Connection requests from untrusted devices -> "allow?" dialog (design §11.2).
+    let mut approve_rx = nv.approval_requests();
+    let (approve_nv, approve_tray) = (nv.clone(), tray.clone());
+    tokio::spawn(async move {
+        while let Some(r) = approve_rx.recv().await {
+            tracing::info!("untrusted device {} ({}) wants to connect", r.device_name, r.peer.ip());
+            let (nv, tray) = (approve_nv.clone(), approve_tray.clone());
+            tokio::spawn(async move {
+                let decision = tray.ask_connect(r.device_name.clone(), r.peer.ip().to_string()).await;
+                tracing::info!("connection request from {}: {decision:?}", r.device_name);
+                nv.resolve_approval(&r.cert_der_hex, decision);
+            });
+        }
+    });
+
+    // Keep the tray's paired-device list in sync with the store.
+    let (dev_clients, dev_tray) = (clients.clone(), tray.clone());
+    tokio::spawn(async move {
+        let mut last: Option<Vec<tray::DeviceEntry>> = None;
+        loop {
+            let now: Vec<tray::DeviceEntry> = dev_clients
+                .list()
+                .into_iter()
+                .map(|c| tray::DeviceEntry { id: c.cert_der_hex.clone(), name: c.name.clone(), trusted: c.trusted })
+                .collect();
+            if last.as_ref() != Some(&now) {
+                dev_tray.send(TrayCmd::Devices(now.clone()));
+                last = Some(now);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    });
+
     // PIN prompts as a dialog.
     let pin_tray = tray.clone();
     tokio::spawn(async move {
@@ -162,6 +195,20 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
             ev = tray_rx.recv() => match ev {
                 Some(TrayEvent::DisconnectAll) => { let _ = mgr_tx.send(ManagerCmd::DisconnectAll); }
                 Some(TrayEvent::OpenLogs) => { let _ = std::process::Command::new("explorer").arg(&log_dir).spawn(); }
+                Some(TrayEvent::SetTrusted(id, trusted)) => {
+                    let name = clients.list().into_iter().find(|c| c.cert_der_hex == id).map(|c| c.name).unwrap_or_default();
+                    if clients.set_trusted(&id, trusted).unwrap_or(false) {
+                        tracing::info!("{name}: trusted = {trusted}");
+                        tray.send(TrayCmd::Notify { title: strings::NOTIFY_TRUST_CHANGED.into(), body: format!("{name}: {}", if trusted { "已信任" } else { "未信任，下次连接时会询问" }) });
+                    }
+                }
+                Some(TrayEvent::Unpair(id)) => {
+                    let name = clients.list().into_iter().find(|c| c.cert_der_hex == id).map(|c| c.name).unwrap_or_default();
+                    if clients.unpair(&id).unwrap_or(false) {
+                        tracing::info!("unpaired {name}");
+                        tray.send(TrayCmd::Notify { title: strings::NOTIFY_UNPAIRED.into(), body: name });
+                    }
+                }
                 Some(TrayEvent::Quit) | None => {
                     tracing::info!("quit from tray");
                     let _ = mgr_tx.send(ManagerCmd::Shutdown);

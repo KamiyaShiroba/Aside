@@ -39,6 +39,26 @@ pub struct PinRequest {
     pub reply: oneshot::Sender<String>,
 }
 
+/// An untrusted (but paired) device wants to start streaming; the operator must allow it.
+pub struct ApprovalRequest {
+    pub device_name: String,
+    pub peer: SocketAddr,
+    pub cert_der_hex: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Approval {
+    AllowOnce,
+    AllowAndTrust,
+    Deny,
+}
+
+/// How long an "allow" stays valid for the device to (re)try.
+pub const APPROVAL_VALID: Duration = Duration::from_secs(120);
+/// How long /launch waits for the operator before telling the client to retry
+/// (Moonlight's read timeout is ~7 s).
+pub const APPROVAL_WAIT: Duration = Duration::from_secs(5);
+
 pub struct NvHttp {
     cfg: HostConfig,
     identity: Arc<Identity>,
@@ -47,9 +67,16 @@ pub struct NvHttp {
     pin_tx: mpsc::UnboundedSender<PinRequest>,
     /// The running stream session (shared with the RTSP/stream side).
     pub stream: SharedSession,
+    approve_tx: Mutex<Option<mpsc::UnboundedSender<ApprovalRequest>>>,
+    /// cert hex -> when the operator allowed it
+    approvals: Mutex<HashMap<String, std::time::Instant>>,
+    /// cert hex of devices with a dialog currently open
+    pending_approvals: Mutex<std::collections::HashSet<String>>,
 }
 
 pub const RTSP_PORT: u16 = 48010;
+/// Shown by the client when an untrusted device has not been allowed yet.
+pub const APPROVAL_MESSAGE: &str = "请在电脑上允许此设备连接，然后重试 / Allow this device on the PC, then retry";
 pub const DESKTOP_APP_ID: u32 = 1;
 
 fn ip_for_url(ip: IpAddr) -> String {
@@ -105,7 +132,85 @@ impl NvHttp {
     pub fn new(cfg: HostConfig, identity: Arc<Identity>, clients: Arc<ClientStore>) -> (Arc<Self>, mpsc::UnboundedReceiver<PinRequest>) {
         let (pin_tx, pin_rx) = mpsc::unbounded_channel();
         let stream: SharedSession = Default::default();
-        (Arc::new(Self { cfg, identity, clients, sessions: Mutex::new(HashMap::new()), pin_tx, stream }), pin_rx)
+        (
+            Arc::new(Self {
+                cfg,
+                identity,
+                clients,
+                sessions: Mutex::new(HashMap::new()),
+                pin_tx,
+                stream,
+                approve_tx: Mutex::new(None),
+                approvals: Mutex::new(HashMap::new()),
+                pending_approvals: Mutex::new(Default::default()),
+            }),
+            pin_rx,
+        )
+    }
+
+    /// Connection requests from untrusted devices. Without a receiver they are denied.
+    pub fn approval_requests(&self) -> mpsc::UnboundedReceiver<ApprovalRequest> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        *self.approve_tx.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    /// The operator's answer to an `ApprovalRequest`.
+    pub fn resolve_approval(&self, cert_der_hex: &str, decision: Approval) {
+        self.pending_approvals.lock().unwrap().remove(cert_der_hex);
+        match decision {
+            Approval::Deny => {}
+            Approval::AllowOnce | Approval::AllowAndTrust => {
+                if decision == Approval::AllowAndTrust {
+                    let _ = self.clients.set_trusted(cert_der_hex, true);
+                }
+                self.approvals.lock().unwrap().insert(cert_der_hex.to_string(), std::time::Instant::now());
+            }
+        }
+    }
+
+    fn approved_recently(&self, cert_der_hex: &str) -> bool {
+        self.approvals.lock().unwrap().get(cert_der_hex).map(|t| t.elapsed() < APPROVAL_VALID).unwrap_or(false)
+    }
+
+    /// Trusted -> Ok. Untrusted -> ask the operator and wait briefly. Returns false if not allowed (yet).
+    async fn connection_allowed(&self, req: &Req) -> bool {
+        let Some(client) = req.peer_cert.as_deref().and_then(|c| self.clients.is_paired_cert(c)) else {
+            return false;
+        };
+        if client.trusted {
+            return true;
+        }
+        let key = client.cert_der_hex.clone();
+        if self.approved_recently(&key) {
+            self.approvals.lock().unwrap().remove(&key); // "allow once" is consumed
+            return true;
+        }
+        let newly_pending = self.pending_approvals.lock().unwrap().insert(key.clone());
+        if newly_pending {
+            let tx = self.approve_tx.lock().unwrap().clone();
+            match tx {
+                Some(tx) => {
+                    let _ = tx.send(ApprovalRequest { device_name: client.name.clone(), peer: req.peer, cert_der_hex: key.clone() });
+                }
+                None => {
+                    self.pending_approvals.lock().unwrap().remove(&key);
+                    return false;
+                }
+            }
+        }
+        let deadline = std::time::Instant::now() + APPROVAL_WAIT;
+        while std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if self.approved_recently(&key) {
+                self.approvals.lock().unwrap().remove(&key);
+                return true;
+            }
+            if !self.pending_approvals.lock().unwrap().contains(&key) {
+                return false; // denied
+            }
+        }
+        false
     }
 
     pub async fn handle(self: Arc<Self>, req: Req) -> Resp {
@@ -127,8 +232,15 @@ impl NvHttp {
             "/pair" => self.pair(req).await,
             "/unpair" => root(200, None, &[]),
             "/applist" if req.https => self.applist(),
-            "/launch" if req.https => self.launch(&req, false),
-            "/resume" if req.https => self.launch(&req, true),
+            "/launch" | "/resume" if req.https => {
+                let resume = req.path == "/resume";
+                if !self.connection_allowed(&req).await {
+                    tracing::info!("{} from {} not allowed (untrusted device, waiting for the operator)", req.path, req.peer);
+                    let tag = if resume { "resume" } else { "gamesession" };
+                    return root(403, Some(APPROVAL_MESSAGE), &[(tag, "0".into())]);
+                }
+                self.launch(&req, resume)
+            }
             "/cancel" if req.https => {
                 if self.stream.lock().unwrap().take().is_some() {
                     tracing::info!("session cancelled by client");
@@ -303,6 +415,8 @@ impl NvHttp {
                         cert_pem: sess.client_cert_pem.clone(),
                         cert_der_hex: hex::encode(&sess.client_cert_der),
                         paired_at: format!("{:?}", std::time::SystemTime::now()),
+                        // Pairing needs the PIN typed on this PC, i.e. the user is here.
+                        trusted: true,
                     };
                     if let Err(e) = self.clients.add(rec) {
                         tracing::error!("saving paired client failed: {e}");

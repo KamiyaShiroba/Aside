@@ -18,12 +18,14 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::desktop;
 use crate::strings as s;
+use aside_proto::nvhttp::Approval;
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_CMD: u32 = WM_APP + 2;
 const ID_DISCONNECT: usize = 10;
 const ID_LOGS: usize = 20;
 const ID_RECALL: usize = 30;
+const ID_DEVICE_BASE: usize = 1000;
 const ID_QUIT: usize = 99;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -36,11 +38,22 @@ pub struct TrayState {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceEntry {
+    /// Client certificate (hex) - the device id.
+    pub id: String,
+    pub name: String,
+    pub trusted: bool,
+}
+
 pub enum TrayCmd {
     State(TrayState),
     Notify { title: String, body: String },
     /// Reply None = cancelled.
     AskPin { device: String, addr: String, reply: oneshot::Sender<Option<String>> },
+    /// An untrusted device wants to connect.
+    AskConnect { device: String, addr: String, reply: oneshot::Sender<Approval> },
+    Devices(Vec<DeviceEntry>),
     Quit,
 }
 
@@ -48,6 +61,8 @@ pub enum TrayCmd {
 pub enum TrayEvent {
     DisconnectAll,
     OpenLogs,
+    SetTrusted(String, bool),
+    Unpair(String),
     Quit,
 }
 
@@ -82,6 +97,12 @@ impl Tray {
         self.send(TrayCmd::AskPin { device, addr, reply });
         rx.await.ok().flatten()
     }
+
+    pub async fn ask_connect(&self, device: String, addr: String) -> Approval {
+        let (reply, rx) = oneshot::channel();
+        self.send(TrayCmd::AskConnect { device, addr, reply });
+        rx.await.unwrap_or(Approval::Deny)
+    }
 }
 
 struct Inner {
@@ -94,6 +115,7 @@ struct Inner {
     /// "Keep the mouse out of the virtual display while disconnected" (default on).
     guard_enabled: bool,
     vd: Option<desktop::VirtualDisplay>,
+    devices: Vec<DeviceEntry>,
 }
 
 const HOTKEY_RECALL: i32 = 1;
@@ -162,7 +184,7 @@ fn run(queue: Arc<Mutex<VecDeque<TrayCmd>>>, events: mpsc::UnboundedSender<TrayE
         let icon = make_icon(&TrayState::default());
         let guard_enabled = std::env::var("ASIDE_MOUSE_GUARD").map(|v| v != "0").unwrap_or(true);
         INNER.with(|i| {
-            *i.borrow_mut() = Some(Inner { hwnd, queue, events, state: TrayState::default(), icon, taskbar_created, guard_enabled, vd: None });
+            *i.borrow_mut() = Some(Inner { hwnd, queue, events, state: TrayState::default(), icon, taskbar_created, guard_enabled, vd: None, devices: Vec::new() });
         });
         add_icon();
         refresh_virtual_display();
@@ -255,11 +277,36 @@ unsafe fn notify(title: &str, body: &str) {
     });
 }
 
+fn wz(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+/// "Paired devices" submenu: per device, "trusted" (checkable) and "unpair".
+unsafe fn devices_submenu(devices: &[DeviceEntry]) -> Option<HMENU> {
+    let sub = CreatePopupMenu().ok()?;
+    if devices.is_empty() {
+        let t = wz(s::NO_DEVICES);
+        let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, PCWSTR(t.as_ptr()));
+        return Some(sub);
+    }
+    for (i, d) in devices.iter().enumerate() {
+        let Ok(dev) = CreatePopupMenu() else { continue };
+        let trust = wz(s::MENU_TRUSTED);
+        let flags = if d.trusted { MF_STRING | MF_CHECKED } else { MF_STRING | MF_UNCHECKED };
+        let _ = AppendMenuW(dev, flags, ID_DEVICE_BASE + 2 * i, PCWSTR(trust.as_ptr()));
+        let unpair = wz(s::MENU_UNPAIR);
+        let _ = AppendMenuW(dev, MF_STRING, ID_DEVICE_BASE + 2 * i + 1, PCWSTR(unpair.as_ptr()));
+        let label = wz(&if d.trusted { d.name.clone() } else { format!("{} ({})", d.name, s::UNTRUSTED) });
+        let _ = AppendMenuW(sub, MF_POPUP, dev.0 as usize, PCWSTR(label.as_ptr()));
+    }
+    Some(sub)
+}
+
 unsafe fn show_menu(hwnd: HWND) {
-    let (st, events) = INNER.with(|i| {
+    let (st, events, devices) = INNER.with(|i| {
         let b = i.borrow();
         let inner = b.as_ref().unwrap();
-        (inner.state.clone(), inner.events.clone())
+        (inner.state.clone(), inner.events.clone(), inner.devices.clone())
     });
     let Ok(menu) = CreatePopupMenu() else { return };
     let header: Vec<u16> = tooltip(&st).encode_utf16().chain([0]).collect();
@@ -268,6 +315,10 @@ unsafe fn show_menu(hwnd: HWND) {
     let dis: Vec<u16> = s::MENU_DISCONNECT.encode_utf16().chain([0]).collect();
     let dis_flags = if st.connected.is_empty() { MF_STRING | MF_GRAYED } else { MF_STRING };
     let _ = AppendMenuW(menu, dis_flags, ID_DISCONNECT, PCWSTR(dis.as_ptr()));
+    if let Some(sub) = devices_submenu(&devices) {
+        let t = wz(s::MENU_DEVICES);
+        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr()));
+    }
     let recall_text: Vec<u16> = s::MENU_RECALL.encode_utf16().chain([0]).collect();
     let _ = AppendMenuW(menu, MF_STRING, ID_RECALL, PCWSTR(recall_text.as_ptr()));
     let logs: Vec<u16> = s::MENU_LOGS.encode_utf16().chain([0]).collect();
@@ -284,6 +335,20 @@ unsafe fn show_menu(hwnd: HWND) {
     let _ = DestroyMenu(menu);
     if cmd.0 as usize == ID_RECALL {
         recall();
+        return;
+    }
+    let c = cmd.0 as usize;
+    if c >= ID_DEVICE_BASE && c < ID_DEVICE_BASE + 2 * devices.len() {
+        let d = &devices[(c - ID_DEVICE_BASE) / 2];
+        if (c - ID_DEVICE_BASE) % 2 == 0 {
+            let _ = events.send(TrayEvent::SetTrusted(d.id.clone(), !d.trusted));
+        } else {
+            let text = wz(&s::confirm_unpair(&d.name));
+            let title = wz("Aside");
+            if MessageBoxW(Some(hwnd), PCWSTR(text.as_ptr()), PCWSTR(title.as_ptr()), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
+                let _ = events.send(TrayEvent::Unpair(d.id.clone()));
+            }
+        }
         return;
     }
     let ev = match cmd.0 as usize {
@@ -308,6 +373,15 @@ unsafe fn drain_commands() {
                 let pin = ask_pin_dialog(&device, &addr);
                 let _ = reply.send(pin);
             }
+            TrayCmd::AskConnect { device, addr, reply } => {
+                let d = ask_connect_dialog(&device, &addr);
+                let _ = reply.send(d);
+            }
+            TrayCmd::Devices(list) => INNER.with(|i| {
+                if let Some(inner) = i.borrow_mut().as_mut() {
+                    inner.devices = list;
+                }
+            }),
             TrayCmd::Quit => PostQuitMessage(0),
         }
     }
@@ -540,6 +614,122 @@ unsafe fn ask_pin_dialog(device: &str, addr: &str) -> Option<String> {
     let _ = DeleteObject(font.into());
     let _ = DeleteObject(big.into());
     PIN_RESULT.with(|r| r.borrow_mut().take())
+}
+
+// Connection approval dialog (untrusted device). Auto-denies after CONNECT_TIMEOUT.
+
+const CONNECT_TIMEOUT_MS: u32 = 30_000;
+const ID_ALLOW_ONCE: usize = 10;
+const ID_ALLOW_TRUST: usize = 11;
+const ID_DENY: usize = IDCANCEL_; // Esc / close = deny
+const TIMER_CONNECT: usize = 7;
+
+thread_local! {
+    static CONNECT_DONE: Cell<bool> = const { Cell::new(false) };
+    static CONNECT_RESULT: Cell<u8> = const { Cell::new(0) };
+}
+
+extern "system" fn connect_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let finish = |r: u8| {
+            CONNECT_RESULT.with(|c| c.set(r));
+            let _ = DestroyWindow(hwnd);
+        };
+        match msg {
+            WM_COMMAND => {
+                match wp.0 & 0xFFFF {
+                    ID_ALLOW_ONCE => finish(1),
+                    ID_ALLOW_TRUST => finish(2),
+                    ID_DENY => finish(0),
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_CONNECT => {
+                tracing::info!("connection request timed out - denied");
+                finish(0);
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                finish(0);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                let _ = KillTimer(Some(hwnd), TIMER_CONNECT);
+                CONNECT_DONE.with(|d| d.set(true));
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+unsafe fn ask_connect_dialog(device: &str, addr: &str) -> Approval {
+    let hinst = GetModuleHandleW(None).unwrap();
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(connect_wndproc),
+        hInstance: hinst.into(),
+        lpszClassName: w!("AsideConnectDialog"),
+        hbrBackground: GetSysColorBrush(COLOR_WINDOW),
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+        ..Default::default()
+    };
+    RegisterClassW(&class);
+
+    let dpi = GetDpiForSystem() as i32;
+    let sc = |v: i32| v * dpi / 96;
+    let (w, h) = (sc(440), sc(180));
+    let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    let title = wz(s::CONNECT_TITLE);
+    let Ok(dlg) = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
+        w!("AsideConnectDialog"),
+        PCWSTR(title.as_ptr()),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        (sw - w) / 2,
+        (sh - h) / 2,
+        w,
+        h,
+        None,
+        None,
+        Some(hinst.into()),
+        None,
+    ) else {
+        return Approval::Deny;
+    };
+    let font = CreateFontW(-(10 * dpi / 72), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH.0 as u32, w!("Microsoft YaHei UI"));
+    let child = |class: PCWSTR, text: &str, style: WINDOW_STYLE, x: i32, y: i32, cw: i32, ch: i32, id: usize| -> HWND {
+        let t = wz(text);
+        let hw = CreateWindowExW(WINDOW_EX_STYLE(0), class, PCWSTR(t.as_ptr()), WS_CHILD | WS_VISIBLE | style, sc(x), sc(y), sc(cw), sc(ch), Some(dlg), Some(HMENU(id as _)), Some(hinst.into()), None)
+            .unwrap_or_default();
+        SendMessageW(hw, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        hw
+    };
+    child(w!("STATIC"), &s::connect_prompt(device, addr, CONNECT_TIMEOUT_MS / 1000), WINDOW_STYLE(0), 16, 14, 408, 64, 0);
+    let once = child(w!("BUTTON"), s::ALLOW_ONCE, WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), 16, 96, 128, 32, ID_ALLOW_ONCE);
+    child(w!("BUTTON"), s::ALLOW_TRUST, WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), 152, 96, 160, 32, ID_ALLOW_TRUST);
+    child(w!("BUTTON"), s::DENY, WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), 320, 96, 104, 32, ID_DENY);
+    CONNECT_DONE.with(|d| d.set(false));
+    CONNECT_RESULT.with(|c| c.set(0));
+    let _ = SetTimer(Some(dlg), TIMER_CONNECT, CONNECT_TIMEOUT_MS, None);
+
+    let _ = ShowWindow(dlg, SW_SHOW);
+    let _ = SetForegroundWindow(dlg);
+    let _ = SetFocus(Some(once));
+
+    let mut msg = MSG::default();
+    while !CONNECT_DONE.with(|d| d.get()) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        if !IsDialogMessageW(dlg, &msg).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    let _ = DeleteObject(font.into());
+    match CONNECT_RESULT.with(|c| c.get()) {
+        1 => Approval::AllowOnce,
+        2 => Approval::AllowAndTrust,
+        _ => Approval::Deny,
+    }
 }
 
 #[cfg(test)]
