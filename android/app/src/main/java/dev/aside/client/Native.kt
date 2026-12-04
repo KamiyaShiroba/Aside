@@ -94,4 +94,13 @@ object Native {
     external fun inputScroll(vertical: Int, horizontal: Int)
     /** Sends the input queued since the last flush as one datagram. */
     external fun inputFlush()
+
+    /** Types Unicode text on the PC (KEYEVENTF_UNICODE) and sends it at once. */
+    external fun inputText(text: String)
+
+    /** The keyboard panel's input-method page is open: the PC reports focus and caret. */
+    external fun streamImeActive(on: Boolean)
+
+    /** [changes, resets, password 0/1, has caret 0/1, x, y, w, h] (caret normalised to the video). */
+    external fun streamIme(): FloatArray?
 }

@@ -82,6 +82,11 @@ fun SettingsScreen() {
             item {
                 Text(stringResource(R.string.settings_pen_buttons_hint), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 6.dp))
             }
+            item { SectionTitle(stringResource(R.string.settings_advanced)) }
+            item { LiveCompositionRow() }
+            item {
+                Text(stringResource(R.string.kb_live_hint), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 6.dp))
+            }
             item { SectionTitle(stringResource(R.string.settings_about)) }
             item {
                 Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface) {
@@ -92,6 +97,23 @@ fun SettingsScreen() {
                     }
                 }
             }
+        }
+    }
+}
+
+/** Keyboard panel, input-method page: send composition as it changes (design §9.10). */
+@Composable
+private fun LiveCompositionRow() {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("keyboard", android.content.Context.MODE_PRIVATE) }
+    var on by remember { mutableStateOf(prefs.getBoolean("live", false)) }
+    Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 20.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(stringResource(R.string.kb_live), fontSize = 16.sp, modifier = Modifier.weight(1f))
+            androidx.compose.material3.Switch(checked = on, onCheckedChange = { on = it; prefs.edit().putBoolean("live", it).apply() })
         }
     }
 }

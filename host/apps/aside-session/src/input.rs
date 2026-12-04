@@ -204,7 +204,10 @@ impl State {
     fn handle(&mut self, ev: InputEvent) {
         match ev {
             InputEvent::Key { vk, down, modifiers, .. } => self.key(vk, down, modifiers),
-            InputEvent::Text(t) => inj::text(&t),
+            InputEvent::Text(t) => {
+                crate::ime::typed();
+                inj::text(&t);
+            }
             InputEvent::MouseRel { dx, dy } => {
                 // Optional speed multiplier (ASIDE_MOUSE_SCALE), with sub-pixel remainder carried over.
                 self.rel_acc.0 += dx as f32 * self.rel_scale;
@@ -317,6 +320,16 @@ impl State {
         if down {
             if !self.held_keys.insert(vk) {
                 return; // duplicate down
+            }
+            crate::ime::typed();
+            // Win+L can't be sent with SendInput (Windows handles it below the input queue).
+            if vk == 0x4C && (self.held_keys.contains(&0x5B) || self.held_keys.contains(&0x5C)) {
+                tracing::info!("Win+L from the tablet: locking the PC");
+                // A tap in between, so releasing Win afterwards doesn't open Start.
+                inj::key(0xA2, true, false);
+                inj::key(0xA2, false, false);
+                let _ = unsafe { windows::Win32::System::Shutdown::LockWorkStation() };
+                return;
             }
             if inj::is_modifier(vk) {
                 inj::key(vk, true, ext);

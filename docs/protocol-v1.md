@@ -183,3 +183,9 @@ aside://pair?v=1&id=<主机ID>&n=<电脑名>&a=<IP,IP>&p=<端口>&fp=<主机证�
 - 会话进程崩溃时，主机发 `ended`（原因以 `error` 开头），平板自动重新 `start`。
 - **输入相关**（仅观看、触控板速度、笔光标）：立即生效。平板改"仅观看"发 `{ "t": "options", "viewOnly": true }`；电脑端改设置由 daemon 推给会话进程（会话进程 stdin 的 `{"cmd":"input",…}`）。电脑端开"禁用输入"时主机发 `{ "t": "options", "inputBlocked": true }`，平板锁定"仅观看"。输入事件本身在 M3.4 定义。
 - **平板自绘光标**（M3.5 鼠标指针模式、虚拟鼠标）：平板发 `{ "t": "options", "hideCursor": true }`，主机采集时不再画光标（WGC `IsCursorCaptureEnabled = false`），重连后平板自动再发。此期间主机在光标变化时（形状、显示/隐藏）发 `{ "t": "cursor", "visible": true, "width": 32, "height": 32, "hotX": 0, "hotY": 0, "rgba": "<base64>" }`：`rgba` 是预乘 alpha 的 RGBA（电脑像素），只有显示状态变化时省略、沿用上一张。平板按"画面像素 / 电脑像素"缩放绘制。反色光标（如 I 形）画成黑色加白边。
+- **输入法文字输入**（M3.5，设计文档 §9.10）：平板打开键盘面板的"输入法"页时发 `{ "t": "imeActive", "active": true }`，关闭时发 `false`，重连后平板自动再发。期间主机用 out-of-context 的 WinEvent 钩子（不注入、不挂键盘钩子）监听焦点变化和文本光标移动，发 `{ "t": "ime", "reset": true, "caret": [x, y, w, h], "password": false }`：
+  - `reset`：平板丢掉镜像缓冲区和正在组的字。焦点变化时、或光标移动但 0.4 秒内 Aside 没有打字/按键时（说明是电脑自己的键盘、鼠标移动了插入点）为 `true`；Aside 自己打字引起的光标移动只更新位置。
+  - `caret`：光标矩形，按视频画面归一化到 0~1；没有光标或不在虚拟屏上时省略。平板把组字预览画在它下方。
+  - `password`：焦点是 Win32 密码框（`Edit` 类且带 `ES_PASSWORD`）。平板把输入框切成密码类型，输入法不记录。UI Automation 的 `IsPassword` 以后再加。
+  - 文字本身走输入事件 `0x17`（UTF-8，每条最多 32 字节，平板按字符边界切开），主机用 `SendInput` + `KEYEVENTF_UNICODE` 注入；退格、回车等是普通按键事件。
+- **Win+L**：`SendInput` 发不出锁屏组合键，主机收到 Win 按住时的 L 改调 `LockWorkStation`（先补一次 Ctrl，避免松开 Win 时弹出开始菜单）。

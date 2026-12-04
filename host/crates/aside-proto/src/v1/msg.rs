@@ -71,6 +71,12 @@ pub enum Msg {
     /// Host -> client: the PC's cursor changed (shape, or shown / hidden). Sent while the
     /// tablet draws the cursor itself (`hideCursor`), so it can draw the PC's own.
     Cursor(CursorShape),
+    /// Client -> host: the keyboard panel's input-method page is open (design §9.10); the
+    /// host watches focus and the text caret only while it is.
+    ImeActive { active: bool },
+    /// Host -> client: the PC's text caret, and whether the tablet must reset its mirror
+    /// buffer (focus changed, or the caret moved for another reason than Aside's typing).
+    Ime(ImeState),
     /// Client -> host: end the session.
     Stop,
     /// Host -> client: the session ended (the connection closes afterwards).
@@ -93,6 +99,22 @@ pub struct CursorShape {
     /// Premultiplied RGBA, row by row, base64. Empty: same image as before.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub rgba: String,
+}
+
+/// Text caret on the PC (protocol §5.5 `ime`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImeState {
+    /// The tablet drops its mirror buffer and any composition.
+    #[serde(default)]
+    pub reset: bool,
+    /// Caret rectangle normalised to the video frame (x, y, width, height, 0..1); None when
+    /// there is no caret or it is not on the streamed display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caret: Option<[f32; 4]>,
+    /// The focused control is a password box: the tablet's keyboard should not learn it.
+    #[serde(default)]
+    pub password: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

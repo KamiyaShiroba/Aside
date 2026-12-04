@@ -64,6 +64,9 @@ pub struct InputOptions {
     /// picture so it isn't shown twice.
     #[serde(default)]
     pub hide_cursor: bool,
+    /// The tablet's input-method page is open: watch focus and the caret (design §9.10).
+    #[serde(default)]
+    pub ime: bool,
     pub trackpad_speed: f32,
     pub pen_cursor: crate::settings::PenCursorSetting,
 }
@@ -87,7 +90,7 @@ pub enum SessionCmd {
 
 impl Default for InputOptions {
     fn default() -> Self {
-        Self { view_only: false, block_input: false, hide_cursor: false, trackpad_speed: 1.0, pen_cursor: Default::default() }
+        Self { view_only: false, block_input: false, hide_cursor: false, ime: false, trackpad_speed: 1.0, pen_cursor: Default::default() }
     }
 }
 
@@ -102,6 +105,8 @@ pub enum SessionEvent {
     AsideStreamChanged(crate::v1::msg::StreamInfo),
     /// The PC's cursor changed (only while the tablet draws the cursor itself).
     Cursor(crate::v1::msg::CursorShape),
+    /// Text caret / reset for the tablet's input method (only while its page is open).
+    Ime(crate::v1::msg::ImeState),
     /// The session needs a fresh process (e.g. the virtual display changed mode); it exits
     /// after sending this and the daemon starts the next epoch.
     AsideRestart { reason: String },

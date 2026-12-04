@@ -91,6 +91,7 @@ fn input_options(settings: &SettingsStore, clients: &ClientStore, cert: Option<&
         view_only: false,
         block_input: cert.and_then(|c| clients.is_paired_cert(c)).is_some_and(|c| c.block_input),
         hide_cursor: false,
+        ime: false,
         trackpad_speed: cfg.trackpad_speed,
         pen_cursor: cfg.pen_cursor,
     }
@@ -319,6 +320,11 @@ pub async fn run(
                             if let Some(h) = hide_cursor { input.hide_cursor = h; }
                             push_input(r, input).await;
                         }
+                        Msg::ImeActive { active } => {
+                            let mut input = r.input.clone();
+                            input.ime = active;
+                            push_input(r, input).await;
+                        }
                         Msg::Stop => {
                             tracing::info!("{} ended the session", r.device);
                             let r = running.take().unwrap();
@@ -346,6 +352,7 @@ pub async fn run(
                         // The tablet's own choices stay as it set them.
                         input.view_only = r.input.view_only;
                         input.hide_cursor = r.input.hide_cursor;
+                        input.ime = r.input.ime;
                         if let Some(a) = &r.aside {
                             if input.block_input != r.input.block_input {
                                 let _ = a.out.send(Msg::Options { view_only: None, input_blocked: Some(input.block_input), hide_cursor: None });
@@ -397,6 +404,11 @@ pub async fn run(
                         SessionEvent::Cursor(c) => {
                             if let Some(a) = running.as_ref().and_then(|r| r.aside.as_ref()) {
                                 let _ = a.out.send(Msg::Cursor(c));
+                            }
+                        }
+                        SessionEvent::Ime(s) => {
+                            if let Some(a) = running.as_ref().and_then(|r| r.aside.as_ref()) {
+                                let _ = a.out.send(Msg::Ime(s));
                             }
                         }
                         SessionEvent::AsideRestart { reason } => {

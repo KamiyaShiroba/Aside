@@ -242,6 +242,46 @@ mod jni_api {
         env.byte_array_from_slice(&out).map(|a| a.into_raw()).unwrap_or(std::ptr::null_mut())
     }
 
+    /// Native.streamImeActive(on): the keyboard panel's input-method page is open.
+    #[no_mangle]
+    pub extern "system" fn Java_dev_aside_client_Native_streamImeActive(_env: JNIEnv, _class: JClass, on: jni::sys::jboolean) {
+        if let Some(s) = STREAM.lock().unwrap().as_ref() {
+            s.set_ime_active(on != 0);
+        }
+    }
+
+    /// Native.streamIme(): [changes, resets, password 0/1, has caret 0/1, x, y, w, h] (caret
+    /// normalised to the video frame).
+    #[no_mangle]
+    pub extern "system" fn Java_dev_aside_client_Native_streamIme(env: JNIEnv, _class: JClass) -> jni::sys::jfloatArray {
+        let (serial, resets, password, caret) = STREAM.lock().unwrap().as_ref().map(|s| s.ime()).unwrap_or((0, 0, false, None));
+        let c = caret.unwrap_or([0.0; 4]);
+        let v = [serial as f32, resets as f32, password as u8 as f32, caret.is_some() as u8 as f32, c[0], c[1], c[2], c[3]];
+        let Ok(a) = env.new_float_array(v.len() as i32) else { return std::ptr::null_mut() };
+        let _ = env.set_float_array_region(&a, 0, &v);
+        a.into_raw()
+    }
+
+    /// Native.inputText(text): types Unicode text on the PC (KEYEVENTF_UNICODE), in events of
+    /// at most 32 UTF-8 bytes (the input packet limit), then sends.
+    #[no_mangle]
+    pub extern "system" fn Java_dev_aside_client_Native_inputText(mut env: JNIEnv, _class: JClass, text: JString) {
+        let text = string(&mut env, &text);
+        let mut chunk = String::new();
+        for ch in text.chars() {
+            if chunk.len() + ch.len_utf8() > 32 {
+                send(aside_proto::input::InputEvent::Text(std::mem::take(&mut chunk)));
+            }
+            chunk.push(ch);
+        }
+        if !chunk.is_empty() {
+            send(aside_proto::input::InputEvent::Text(chunk));
+        }
+        if let Some(s) = STREAM.lock().unwrap().as_ref() {
+            s.flush_input();
+        }
+    }
+
     #[no_mangle]
     pub extern "system" fn Java_dev_aside_client_Native_streamViewOnly(_env: JNIEnv, _class: JClass, on: jni::sys::jboolean) {
         if let Some(s) = STREAM.lock().unwrap().as_ref() {

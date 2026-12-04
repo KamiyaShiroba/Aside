@@ -28,6 +28,13 @@ class StreamInput(private val view: View, private val allowed: () -> Boolean) {
 
     /** Where the tablet-drawn cursor is (0..1 of the picture), for pointer / virtual mouse. */
     var onCursor: ((Float, Float) -> Unit)? = null
+    /**
+     * The keyboard panel's input-method box (design §9.10) while its page is open: it keeps
+     * the focus (touching the picture doesn't take it), gets the soft keyboard's key events
+     * first, and starts over when the user touches or clicks on the PC.
+     */
+    @Volatile
+    var ime: ImeSink? = null
     private var cursorX = 0.5f
     private var cursorY = 0.5f
     /** When the pen was last in range: fingers are ignored meanwhile (palm rejection). */
@@ -56,6 +63,12 @@ class StreamInput(private val view: View, private val allowed: () -> Boolean) {
         }
     }
 
+    /** Takes the focus back (keys, captured touchpad) after the keyboard panel's text box had it. */
+    fun focus() {
+        view.requestFocus()
+        capturePointer()
+    }
+
     fun detach() {
         if (active === this) active = null
         runCatching { view.releasePointerCapture() }
@@ -67,7 +80,7 @@ class StreamInput(private val view: View, private val allowed: () -> Boolean) {
             val d = InputDevice.getDevice(id) ?: return@any false
             d.supportsSource(InputDevice.SOURCE_TOUCHPAD) || (d.supportsSource(InputDevice.SOURCE_MOUSE) && !d.supportsSource(InputDevice.SOURCE_TOUCHSCREEN))
         }
-        if (!has || !view.hasWindowFocus()) return
+        if (!has || !view.hasWindowFocus() || ime != null) return
         // Captured events go to the focused view only: make sure that's us (an overlay button
         // can take focus, and then the touchpad seemed dead).
         view.requestFocus()
@@ -80,9 +93,12 @@ class StreamInput(private val view: View, private val allowed: () -> Boolean) {
 
     private fun onMotion(e: MotionEvent) {
         // Touching the picture takes focus back (captured touchpad events follow focus).
-        if (e.actionMasked == MotionEvent.ACTION_DOWN && !view.isFocused) {
-            view.requestFocus()
-            capturePointer()
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+            ime?.let { s -> view.post { s.reset() } }
+            if (!view.isFocused && ime == null) {
+                view.requestFocus()
+                capturePointer()
+            }
         }
         if (!allowed()) return
         val tool = e.getToolType(e.actionIndex.coerceAtMost(e.pointerCount - 1))
@@ -461,6 +477,13 @@ class StreamInput(private val view: View, private val allowed: () -> Boolean) {
 
     private fun onKey(e: KeyEvent): Boolean {
         if (!allowed()) return false
+        val sink = ime
+        if (sink != null && (e.flags and KeyEvent.FLAG_SOFT_KEYBOARD != 0 || e.deviceId == android.view.KeyCharacterMap.VIRTUAL_KEYBOARD)) {
+            if (sink.softKey(e)) return true
+        } else if (sink != null && e.action == KeyEvent.ACTION_UP) {
+            // A hardware key moved the PC's caret or did something else: start over.
+            view.post { sink.reset() }
+        }
         PenButton.of(e)?.let { b ->
             val action = PenButtons.action(view.context, b)
             if (action != PenAction.PASS_THROUGH) {

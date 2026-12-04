@@ -37,6 +37,8 @@ import androidx.compose.material.icons.outlined.Mouse
 import androidx.compose.material.icons.outlined.DesktopWindows
 import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.Keyboard
+import androidx.compose.foundation.layout.offset
 import androidx.compose.material.icons.automirrored.outlined.Logout
 import dev.aside.client.BarSide
 import dev.aside.client.InputMode
@@ -123,6 +125,55 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
     var videoWidthPx by remember { mutableIntStateOf(0) }
     var input by remember { mutableStateOf<StreamInput?>(null) }
     val ownCursor = mode == InputMode.TRACKPAD || virtualMouse
+    // Keyboard panel (design §9.7) and its input-method text box (§9.10).
+    var keyboardOpen by remember { mutableStateOf(false) }
+    var kbTab by remember { mutableStateOf(KeyboardTab.IME) }
+    val sink = remember { dev.aside.client.ImeSink(context) }
+    var composing by remember { mutableStateOf("") }
+    var imePassword by remember { mutableStateOf(false) }
+    var caret by remember { mutableStateOf<FloatArray?>(null) }
+    // Advanced setting (Settings > Advanced): send composition as it changes.
+    val liveComposition = remember { context.getSharedPreferences("keyboard", Context.MODE_PRIVATE).getBoolean("live", false) }
+    val imeOn = keyboardOpen && kbTab == KeyboardTab.IME && stats.state == "streaming"
+    LaunchedEffect(Unit) {
+        sink.onComposing = { composing = it }
+        sink.allowed = { inputAllowed.value }
+        sink.liveComposition = liveComposition
+    }
+    // While the input-method page is open: the text box has the focus and the soft keyboard,
+    // and the PC reports focus changes and its caret (resets the buffer, places the preview).
+    LaunchedEffect(imeOn, input) {
+        val si = input ?: return@LaunchedEffect
+        if (!imeOn) {
+            if (si.ime != null) {
+                si.ime = null
+                Native.streamImeActive(false)
+                sink.hideKeyboard()
+                si.focus()
+            }
+            caret = null
+            composing = ""
+            return@LaunchedEffect
+        }
+        si.ime = sink
+        sink.reset()
+        sink.showKeyboard()
+        Native.streamImeActive(true)
+        var resets = -1f
+        var changes = -1f
+        while (true) {
+            val s = Native.streamIme()
+            if (s != null && s.size >= 8 && s[0] != changes) {
+                changes = s[0]
+                if (resets >= 0f && s[1] != resets) sink.reset()
+                resets = s[1]
+                imePassword = s[2] != 0f
+                sink.setPassword(imePassword)
+                caret = if (s[3] != 0f) floatArrayOf(s[4], s[5], s[6], s[7]) else null
+            }
+            delay(40)
+        }
+    }
     // Push the mode to the input handler, and keep the PC's cursor out of the picture while
     // the tablet draws its own (sent again after a reconnect by the core).
     LaunchedEffect(mode, pointerSpeed, input, ownCursor, stats.state == "streaming") {
@@ -166,6 +217,7 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
     }
 
     BackHandler { onExit() }
+    BackHandler(enabled = keyboardOpen) { keyboardOpen = false }
 
     // Immersive, screen on, low-latency Wi-Fi while streaming (design §6.2, §6.3).
     DisposableEffect(Unit) {
@@ -253,10 +305,29 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
                 modifier = Modifier.fillMaxSize(),
             )
         }
+            // The input method's target: present but invisible.
+            AndroidView(factory = { sink }, modifier = Modifier.size(1.dp).align(Alignment.TopStart))
+            // Composition shown next to the PC's caret, as if typed there.
+            val c = caret
+            if (imeOn && composing.isNotEmpty() && c != null) {
+                val density = androidx.compose.ui.platform.LocalDensity.current
+                var boxW by remember { mutableIntStateOf(0) }
+                var boxH by remember { mutableIntStateOf(0) }
+                Box(Modifier.fillMaxSize().onSizeChanged { boxW = it.width; boxH = it.height }) {
+                    Text(
+                        composing,
+                        color = Color.White,
+                        fontSize = 16.sp,
+                        modifier = Modifier
+                            .offset { androidx.compose.ui.unit.IntOffset((c[0] * boxW).toInt(), ((c[1] + c[3]) * boxH).toInt() + with(density) { 2.dp.roundToPx() }) }
+                            .clip(RoundedCornerShape(6.dp)).background(Accent).padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            }
             if (ownCursor && cursorVisible && stats.state == "streaming") {
                 LocalCursor(cursor.x, cursor.y, cursorImage, if (stats.width > 0) videoWidthPx.toFloat() / stats.width else 1f)
             }
-            if (mode == InputMode.TOUCH && virtualMouse && stats.state == "streaming" && !railOpen) {
+            if (mode == InputMode.TOUCH && virtualMouse && stats.state == "streaming" && !railOpen && !keyboardOpen) {
                 VirtualMouse(
                     cursor.x, cursor.y,
                     onMove = { x, y -> input?.cursorTo(x, y) },
@@ -312,7 +383,7 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
                 Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp).clip(RoundedCornerShape(50)).background(Color(0xCC8A5300)).padding(horizontal = 14.dp, vertical = 8.dp),
             ) { Text(stringResource(R.string.stream_wifi_24), color = Color.White, fontSize = 13.sp) }
         }
-        if (mode == InputMode.TRACKPAD && stats.state == "streaming" && !railOpen) {
+        if (mode == InputMode.TRACKPAD && stats.state == "streaming" && !railOpen && !keyboardOpen) {
             PointerButtons(
                 stripLeft = ballLeft,
                 onButton = { b, down -> input?.mouseButton(b, down) },
@@ -362,6 +433,9 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
                     },
                     BarItem(stringResource(R.string.bar_desktop), Icons.Outlined.DesktopWindows) { send(intArrayOf(VK_LWIN, 0x44)) },
                     BarItem(stringResource(R.string.bar_task_view), Icons.Outlined.Dashboard) { send(intArrayOf(VK_LWIN, 0x09)) },
+                    BarItem(stringResource(R.string.bar_keyboard), Icons.Outlined.Keyboard, active = keyboardOpen) {
+                        close(); keyboardOpen = !keyboardOpen
+                    },
                 ),
                 panel = if (!panelOpen) null else { {
                     when (page) {
@@ -512,6 +586,18 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
                     }
                 } },
             )
+            if (keyboardOpen) {
+                KeyboardPanel(
+                    tab = kbTab,
+                    onTab = { kbTab = it },
+                    onClose = { keyboardOpen = false },
+                    key = { vk, down -> if (inputAllowed.value) { Native.inputKey(vk, down, 0); Native.inputFlush() } },
+                    onKeys = { if (imeOn) sink.reset() },
+                    composing = composing,
+                    password = imePassword,
+                    onShowIme = { sink.showKeyboard() },
+                )
+            }
         }
     }
 }

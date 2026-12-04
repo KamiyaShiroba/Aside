@@ -110,6 +110,12 @@ struct Shared {
     /// The PC's cursor (latest `cursor` message) and a counter bumped on every change.
     cursor: Mutex<Option<aside_proto::v1::msg::CursorShape>>,
     cursor_serial: AtomicU32,
+    /// The input-method page is open (sent again after a reconnect).
+    ime_active: AtomicBool,
+    /// Latest `ime` message; `ime_serial` bumps on every one, `ime_resets` on every reset.
+    ime: Mutex<Option<aside_proto::v1::msg::ImeState>>,
+    ime_serial: AtomicU32,
+    ime_resets: AtomicU32,
     /// Last frame handed to the decoder with nothing missing before it (0 = none since the
     /// keying started). The PC recovers from a long-term reference at or before it.
     last_good: AtomicU32,
@@ -231,6 +237,24 @@ impl Stream {
         Some((c.visible, c.width, c.height, c.hot_x, c.hot_y, rgba))
     }
 
+    /// The keyboard panel's input-method page opened / closed (design §9.10).
+    pub fn set_ime_active(&self, on: bool) {
+        self.shared.ime_active.store(on, Ordering::Release);
+        let _ = self.cmds.send(Msg::ImeActive { active: on });
+    }
+
+    /// (changes, resets, password, caret x/y/w/h or None): counters bump on every `ime`
+    /// message and every reset, so a poller never misses a reset.
+    pub fn ime(&self) -> (u32, u32, bool, Option<[f32; 4]>) {
+        let s = self.shared.ime.lock().unwrap();
+        (
+            self.shared.ime_serial.load(Ordering::Acquire),
+            self.shared.ime_resets.load(Ordering::Acquire),
+            s.as_ref().is_some_and(|s| s.password),
+            s.as_ref().and_then(|s| s.caret),
+        )
+    }
+
     /// Ends the session (sends `stop`, closes everything).
     pub fn stop(&self) {
         self.shared.stop.store(true, Ordering::Release);
@@ -265,6 +289,10 @@ pub fn start(core: &'static Core, host_id: &str, req: StartRequest, decoder: Box
         hide_cursor: AtomicBool::new(false),
         cursor: Mutex::new(None),
         cursor_serial: AtomicU32::new(0),
+        ime_active: AtomicBool::new(false),
+        ime: Mutex::new(None),
+        ime_serial: AtomicU32::new(0),
+        ime_resets: AtomicU32::new(0),
         last_good: AtomicU32::new(0),
         last_video_ms: AtomicU64::new(0),
         t0: Instant::now(),
@@ -481,6 +509,12 @@ async fn control(core: &'static Core, host_id: &str, mut req: StartRequest, deco
                     if shared.hide_cursor.load(Ordering::Acquire) {
                         let _ = write_msg(&mut conn.wr, &Msg::Options { view_only: None, input_blocked: None, hide_cursor: Some(true) }).await;
                     }
+                    if shared.ime_active.load(Ordering::Acquire) {
+                        let _ = write_msg(&mut conn.wr, &Msg::ImeActive { active: true }).await;
+                    }
+                    // Whatever the tablet typed before is no longer known to be there.
+                    shared.ime_resets.fetch_add(1, Ordering::AcqRel);
+                    shared.ime_serial.fetch_add(1, Ordering::AcqRel);
                     shared.stats.lock().unwrap().reconnecting = false;
                     continue 'session;
                 }
@@ -530,6 +564,13 @@ async fn run_conn(conn: &mut Conn, udp: &UdpSocket, shared: &Shared, cmds: &mut 
                     apply_info(shared, udp, conn.addr, info, false)?;
                 }
                 Some(Msg::Options { input_blocked: Some(b), .. }) => shared.stats.lock().unwrap().input_blocked = b,
+                Some(Msg::Ime(s)) => {
+                    if s.reset {
+                        shared.ime_resets.fetch_add(1, Ordering::AcqRel);
+                    }
+                    *shared.ime.lock().unwrap() = Some(s);
+                    shared.ime_serial.fetch_add(1, Ordering::AcqRel);
+                }
                 Some(Msg::Cursor(c)) => {
                     let mut cur = shared.cursor.lock().unwrap();
                     // Visibility-only updates keep the previous image.
