@@ -36,6 +36,9 @@ pub trait HostInfo: Send + Sync + 'static {
     /// A paired client asked to stream (§5.1). Messages for the client go to `out` (`started`,
     /// `streamChanged`, `options`, `ended`). The returned link takes the client's messages;
     /// dropping it means the control connection closed.
+    fn unpair(&self, _cert_der: &[u8], _device_name: &str) -> Result<bool> {
+        Ok(false)
+    }
     fn start_session(&self, _req: SessionRequest, _out: UnboundedSender<Msg>) -> StartFuture {
         Box::pin(async { Err((ErrorCode::Busy, "streaming is not supported by this host".to_string())) })
     }
@@ -164,6 +167,14 @@ async fn handle(acceptor: tokio_rustls::TlsAcceptor, stream: tokio::net::TcpStre
                 }
                 None => Msg::Error { code: ErrorCode::BadRequest, message: "pakeConfirm without pakeStart".into() },
             },
+            Msg::Unpair => {
+                match info.unpair(&cert, &device_name) {
+                    Ok(removed) => tracing::info!("{device_name} ({peer}) removed this PC: unpaired here too ({removed})"),
+                    Err(e) => tracing::warn!("{device_name}: could not unpair: {e:#}"),
+                }
+                write_msg(&mut tls, &Msg::Unpaired).await?;
+                break;
+            }
             Msg::Start(request) => {
                 let (paired, trusted) = info.client_status(&cert);
                 if !paired {

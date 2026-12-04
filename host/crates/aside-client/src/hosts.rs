@@ -168,6 +168,17 @@ impl Hosts {
         Some((SocketAddr::new(h.addr.parse().ok()?, h.port), h.fingerprint.clone(), h.name.clone()))
     }
 
+    /// After "Remove" on the tablet: no longer paired here (whatever the PC said last).
+    pub fn forget(&self, id: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        for h in inner.hosts.values_mut().filter(|h| h.id == id) {
+            h.paired = false;
+            h.known = false;
+            h.trusted = false;
+            h.error = None;
+        }
+    }
+
     /// After pairing: show the host as paired without waiting for a new probe.
     pub fn mark_paired(&self, id: &str, trusted: bool) {
         let mut inner = self.inner.lock().unwrap();
@@ -263,7 +274,10 @@ impl Hosts {
                             h.status = Status::Ready;
                             h.addr = ip.to_string();
                             h.name = w.host_name.clone();
-                            h.paired = w.paired;
+                            // Paired only if both sides still are ("Remove" on the tablet
+                            // drops it here even when the PC couldn't be told).
+                            h.known = core.paired.get(&h.id).is_some();
+                            h.paired = w.paired && h.known;
                             h.trusted = w.trusted;
                             h.input_blocked = w.input_blocked;
                             h.host_version = w.host_version.clone();
@@ -389,7 +403,7 @@ async fn refresh_once(core: &'static Core, generation: u64, offline_too: bool) -
                 h.online = true;
                 h.status = Status::Ready;
                 h.name = w.host_name;
-                h.paired = w.paired;
+                h.paired = w.paired && known;
                 h.trusted = w.trusted;
                 h.input_blocked = w.input_blocked;
                 h.host_version = w.host_version;

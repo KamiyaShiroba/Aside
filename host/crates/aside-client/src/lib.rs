@@ -137,7 +137,14 @@ mod jni_api {
     pub extern "system" fn Java_dev_aside_client_Native_forget(mut env: JNIEnv, _class: JClass, host_id: JString) {
         let id = string(&mut env, &host_id);
         if let Some(c) = super::core() {
+            let pinned = c.paired.get(&id);
             c.paired.remove(&id);
+            c.hosts.forget(&id);
+            // Tell the PC too, so it stops listing this tablet (best effort: if it is offline,
+            // it keeps the entry, and the tablet shows it as not paired anyway).
+            if let (Some(p), Some((addr, _, _))) = (pinned, c.hosts.online(&id)) {
+                c.runtime.spawn(super::pair::unpair_on_host(c, addr, p.fingerprint));
+            }
         }
     }
 

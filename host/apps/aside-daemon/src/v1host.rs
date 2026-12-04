@@ -180,6 +180,13 @@ impl aside_proto::v1::server::HostInfo for V1Host {
         })
     }
 
+    fn unpair(&self, cert_der: &[u8], device_name: &str) -> Result<bool> {
+        let removed = self.clients.unpair(&hex::encode(cert_der))?;
+        if removed {
+            self.tray.send(crate::tray::TrayCmd::Notify { title: crate::strings::s("notify-unpaired").into(), body: device_name.to_string() });
+        }
+        Ok(removed)
+    }
     fn add_paired(&self, cert_der: &[u8], device_id: &str, device_name: &str, peer: SocketAddr) -> Result<bool> {
         let cert_pem = format!(
             "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",

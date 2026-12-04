@@ -102,3 +102,20 @@ fn store(core: &Core, id: &str, name: &str, fp: &str, addr: SocketAddr, trusted:
     core.paired.put(PairedHost { id: id.into(), name: name.into(), fingerprint: fp.into(), addrs: vec![addr.ip().to_string()], port: addr.port(), trusted, paired_at: now() });
     core.hosts.mark_paired(id, trusted);
 }
+
+/// "Remove" on the tablet: ask the PC to forget this tablet as well (protocol §4.3 `unpair`).
+pub async fn unpair_on_host(core: &'static Core, addr: std::net::SocketAddr, fingerprint: String) {
+    use aside_proto::v1::frame::{read_msg, write_msg};
+    use aside_proto::v1::msg::Msg;
+    let r: anyhow::Result<()> = async {
+        let (mut tls, _) = aside_proto::v1::client::connect(addr, &fingerprint, &core.identity, &core.hello).await?;
+        write_msg(&mut tls, &Msg::Unpair).await?;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), read_msg(&mut tls)).await;
+        Ok(())
+    }
+    .await;
+    match r {
+        Ok(()) => log::info!("unpaired on the PC ({addr})"),
+        Err(e) => log::warn!("could not unpair on the PC ({addr}): {e:#}"),
+    }
+}

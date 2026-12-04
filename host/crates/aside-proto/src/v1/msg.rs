@@ -77,6 +77,11 @@ pub enum Msg {
     /// Host -> client: the PC's text caret, and whether the tablet must reset its mirror
     /// buffer (focus changed, or the caret moved for another reason than Aside's typing).
     Ime(ImeState),
+    /// Client -> host (after `welcome`): the user removed this PC on the tablet; forget the
+    /// tablet here too. The host answers `unpaired` and closes the connection.
+    Unpair,
+    /// Host -> client: the pairing is gone on the PC.
+    Unpaired,
     /// Client -> host: end the session.
     Stop,
     /// Host -> client: the session ended (the connection closes afterwards).

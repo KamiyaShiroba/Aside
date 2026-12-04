@@ -155,10 +155,21 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
 
     // ASIDE_BIND=127.0.0.1 + ASIDE_NO_MDNS=1 for local smoke tests (no firewall prompt).
     let bind: IpAddr = std::env::var("ASIDE_BIND").ok().and_then(|s| s.parse().ok()).unwrap_or([0, 0, 0, 0].into());
-    let _mdns = if std::env::var_os("ASIDE_NO_MDNS").is_none() { Some(aside_proto::mdns::advertise(&hostname, 47989)?) } else { None };
     let key_der = identity.key.to_pkcs8_der()?.as_bytes().to_vec();
-    let http = tokio::spawn(serve_http(SocketAddr::new(bind, 47989), handler.clone()));
-    let https = tokio::spawn(serve_https(SocketAddr::new(bind, 47984), identity.cert_der.clone(), key_der.clone(), handler));
+    // Moonlight compatibility layer (GameStream: `_nvstream` advertisement, HTTP/HTTPS pairing
+    // and launch, RTSP): a developer switch since M3.7, off unless ASIDE_MOONLIGHT=1. The Aside
+    // app uses its own protocol (docs/protocol-v1.md).
+    let moonlight = std::env::var("ASIDE_MOONLIGHT").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let mut listeners = Vec::new();
+    let mut _mdns = None;
+    if moonlight {
+        tracing::info!("Moonlight compatibility on (ASIDE_MOONLIGHT=1)");
+        if std::env::var_os("ASIDE_NO_MDNS").is_none() {
+            _mdns = Some(aside_proto::mdns::advertise(&hostname, 47989)?);
+        }
+        listeners.push(tokio::spawn(serve_http(SocketAddr::new(bind, 47989), handler.clone())));
+        listeners.push(tokio::spawn(serve_https(SocketAddr::new(bind, 47984), identity.cert_der.clone(), key_der.clone(), handler)));
+    }
 
     // Aside protocol v1 (docs/protocol-v1.md): control port + `_aside._tcp` advertisement.
     let v1_listener = aside_proto::v1::server::bind(bind, aside_proto::v1::DEFAULT_PORT).await?;
@@ -176,10 +187,12 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
 
     // RTSP handshake. Audio pings are just absorbed (audio is off by default).
     let state = Arc::new(StreamState::default());
-    let rtsp_srv = Arc::new(RtspServer { launch: nv.stream.clone(), state: state.clone(), codec_support: codecs });
-    let rtsp = tokio::spawn(serve_rtsp(TcpListener::bind(SocketAddr::new(bind, RTSP_PORT)).await?, rtsp_srv));
-    let audio_sock = Arc::new(UdpSocket::bind(SocketAddr::new(bind, AUDIO_PORT)).await?);
-    tokio::spawn(serve_pings(audio_sock, nv.stream.clone(), state.clone(), false));
+    if moonlight {
+        let rtsp_srv = Arc::new(RtspServer { launch: nv.stream.clone(), state: state.clone(), codec_support: codecs });
+        listeners.push(tokio::spawn(serve_rtsp(TcpListener::bind(SocketAddr::new(bind, RTSP_PORT)).await?, rtsp_srv)));
+        let audio_sock = Arc::new(UdpSocket::bind(SocketAddr::new(bind, AUDIO_PORT)).await?);
+        tokio::spawn(serve_pings(audio_sock, nv.stream.clone(), state.clone(), false));
+    }
 
     // Starts / stops aside-session processes.
     let mut manager = tokio::spawn(sessions::run(nv.stream.clone(), state.clone(), bind, clients.clone(), settings.clone(), tray.clone(), mgr_rx));
@@ -234,7 +247,7 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
         }
     });
 
-    tracing::info!("ready - open Moonlight on the tablet (same network) and pick this PC");
+    tracing::info!("ready - open Aside on the tablet (same network) and pick this PC");
     loop {
         tokio::select! {
             r = &mut manager => { r??; break; }
@@ -271,7 +284,7 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
                 break;
             }
         }
-        if http.is_finished() || https.is_finished() || rtsp.is_finished() {
+        if listeners.iter().any(|l| l.is_finished()) {
             anyhow::bail!("a network listener stopped unexpectedly");
         }
     }
