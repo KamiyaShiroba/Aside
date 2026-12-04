@@ -54,6 +54,8 @@ pub struct StreamStats {
     pub height: u32,
     pub fps: u32,
     pub codec: String,
+    /// 8 or 10.
+    pub bit_depth: u8,
     pub bitrate_kbps: u32,
     /// Measured over the last second.
     pub received_fps: f32,
@@ -340,14 +342,16 @@ async fn open(core: &'static Core, host_id: &str, pinned: &PairedHost, req: &Sta
     }
     shared.stats.lock().unwrap().input_blocked = welcome.input_blocked;
     write_msg(&mut tls, &Msg::Start(req.clone())).await?;
-    if first {
-        set_state(shared, "waiting", None, None);
-    }
-    // `started` (the PC may first ask the user, so wait a while the first time).
-    let wait = if first { Duration::from_secs(60) } else { Duration::from_secs(10) };
+    // `started`; an untrusted device is first announced as `awaitingApproval` while the PC asks
+    // its user (then the tablet says so, and waits longer).
+    let mut wait = Duration::from_secs(if first { 20 } else { 10 });
     let info = loop {
         match tokio::time::timeout(wait, read_msg(&mut tls)).await.map_err(|_| fail("timeout", "no answer from the PC".into()))?? {
             Some(Msg::Started(info)) => break info,
+            Some(Msg::AwaitingApproval) => {
+                set_state(shared, "waiting", None, None);
+                wait = Duration::from_secs(60);
+            }
             Some(Msg::Error { code, message }) => {
                 let c = match code {
                     ErrorCode::Denied => "denied",
@@ -405,6 +409,7 @@ fn apply_info(shared: &Shared, udp: &UdpSocket, host: SocketAddr, info: StreamIn
     s.height = info.height;
     s.fps = info.fps;
     s.codec = info.codec;
+    s.bit_depth = info.bit_depth;
     s.bitrate_kbps = info.bitrate_kbps;
     Ok(())
 }

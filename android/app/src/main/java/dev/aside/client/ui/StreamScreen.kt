@@ -101,7 +101,10 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
     var viewOnly by remember { mutableStateOf(HostPrefs.viewOnly(context, host.id)) }
     // Read from the input listeners (outside composition): always the latest values.
     val inputAllowed = androidx.compose.runtime.rememberUpdatedState(!viewOnly && !host.inputBlocked && !stats.inputBlocked)
-    val wanted = wanted(device, scale, fpsCap, bitrate)
+    // The cap follows the PC's virtual display orientation (§9.5).
+    val streamPortrait = if (stats.width > 0) stats.height > stats.width else device.height > device.width
+    val wanted = wanted(device, scale, fpsCap, bitrate, streamPortrait)
+    var tenBit by remember { mutableStateOf(device.main10 && HostPrefs.tenBit(context, host.id)) }
     // Bumped by "Try again": recreates the SurfaceView, which restarts the stream.
     var attempt by remember { mutableIntStateOf(0) }
     // Side bar, input mode and the tablet-drawn cursor (design §9.7).
@@ -125,6 +128,24 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
     LaunchedEffect(mode, pointerSpeed, input, ownCursor, stats.state == "streaming") {
         input?.let { it.mode = mode; it.trackpadSpeed = pointerSpeed }
         if (stats.state == "streaming") Native.streamHideCursor(ownCursor)
+    }
+
+    // Device orientation (design §9.5): the tablet turned and the PC's display didn't (held
+    // ~1 s, so turning past doesn't ask). With the system's rotation lock on, the app doesn't
+    // turn and nothing is asked. "Not now" holds until the two match again.
+    val tabletPortrait = androidx.compose.ui.platform.LocalConfiguration.current.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT
+    var askRotate by remember { mutableStateOf(false) }
+    var rotateDeclined by remember { mutableStateOf(false) }
+    LaunchedEffect(tabletPortrait, streamPortrait, stats.state == "streaming" && stats.width > 0) {
+        askRotate = false
+        if (stats.state != "streaming" || stats.width == 0) return@LaunchedEffect
+        if (tabletPortrait == streamPortrait) {
+            rotateDeclined = false
+            return@LaunchedEffect
+        }
+        if (rotateDeclined) return@LaunchedEffect
+        delay(1000)
+        askRotate = true
     }
 
     // The PC's own cursor (theme, shape) for the tablet-drawn one.
@@ -160,7 +181,20 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
         // Like moonlight-android: hold high-performance mode as well (some devices only honour one).
         @Suppress("DEPRECATION")
         val perfLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "aside-stream-perf").apply { setReferenceCounted(false); acquire() }
+        // Screen off / app in the background (design §6.3): the surface goes away, which stops
+        // the stream (surfaceDestroyed); it reconnects when the surface comes back. Meanwhile
+        // let Wi-Fi sleep.
+        val lifecycle = (activity as androidx.lifecycle.LifecycleOwner).lifecycle
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, e ->
+            when (e) {
+                androidx.lifecycle.Lifecycle.Event.ON_STOP -> { lock.release(); perfLock.release() }
+                androidx.lifecycle.Lifecycle.Event.ON_START -> { lock.acquire(); perfLock.acquire() }
+                else -> {}
+            }
+        }
+        lifecycle.addObserver(observer)
         onDispose {
+            lifecycle.removeObserver(observer)
             Native.streamStop()
             lock.release()
             perfLock.release()
@@ -208,6 +242,7 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
                                     host.id, h.surface, p.width, p.height, p.fps, p.bitrateKbps,
                                     device.codecs.joinToString(","),
                                     host.inputBlocked || HostPrefs.viewOnly(ctx, host.id),
+                                    device.main10 && HostPrefs.tenBit(ctx, host.id),
                                 )
                             }
                             override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {}
@@ -282,6 +317,23 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
                 stripLeft = ballLeft,
                 onButton = { b, down -> input?.mouseButton(b, down) },
                 onScroll = { input?.scroll(it) },
+            )
+        }
+        if (askRotate && stats.state == "streaming") {
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { askRotate = false; rotateDeclined = true },
+                title = { Text(stringResource(if (tabletPortrait) R.string.rotate_title_portrait else R.string.rotate_title_landscape)) },
+                text = { Text(stringResource(R.string.rotate_body)) },
+                confirmButton = {
+                    androidx.compose.material3.TextButton(onClick = {
+                        askRotate = false
+                        val p = wanted(device, scale, fpsCap, bitrate, tabletPortrait)
+                        Native.streamChange(p.width, p.height, p.fps, p.bitrateKbps, -1, if (tabletPortrait) 90 else 0)
+                    }) { Text(stringResource(R.string.rotate_yes)) }
+                },
+                dismissButton = {
+                    androidx.compose.material3.TextButton(onClick = { askRotate = false; rotateDeclined = true }) { Text(stringResource(R.string.rotate_no)) }
+                },
             )
         }
         if (stats.state == "streaming") {
@@ -370,16 +422,16 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
                                 val v = rates[i]
                                 fpsCap = if (v == device.maxFps) 0 else v
                                 HostPrefs.setFps(context, host.id, fpsCap)
-                                apply(wanted(device, scale, fpsCap, bitrate))
+                                apply(wanted(device, scale, fpsCap, bitrate, streamPortrait))
                             }
                             PanelTitle(stringResource(R.string.display_quality))
                             Segmented(
-                                QUALITY.map { (res, v) -> stringResource(res) to "${(device.width * v / 100) and 1.inv()}×${(device.height * v / 100) and 1.inv()}" },
+                                QUALITY.map { (res, v) -> stringResource(res) to wanted(device, v, fpsCap, bitrate, streamPortrait).let { "${it.width}×${it.height}" } },
                                 QUALITY.indexOfFirst { it.second == scale },
                             ) { i ->
                                 scale = QUALITY[i].second
                                 HostPrefs.setScale(context, host.id, scale)
-                                apply(wanted(device, scale, fpsCap, bitrate))
+                                apply(wanted(device, scale, fpsCap, bitrate, streamPortrait))
                             }
                             PanelTitle(stringResource(R.string.display_bitrate))
                             val auto = StreamDevice.defaultBitrateKbps(wanted.width, wanted.height, wanted.fps) / 1000
@@ -389,8 +441,18 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
                             ) { i ->
                                 bitrate = BITRATE_TIERS[i]
                                 HostPrefs.setBitrate(context, host.id, bitrate)
-                                apply(wanted(device, scale, fpsCap, bitrate))
+                                apply(wanted(device, scale, fpsCap, bitrate, streamPortrait))
                             }
+                            if (device.main10) {
+                                PanelCard {
+                                    PanelSwitchRow(stringResource(R.string.display_ten_bit), stringResource(R.string.display_ten_bit_hint), tenBit) {
+                                        tenBit = it
+                                        HostPrefs.setTenBit(context, host.id, it)
+                                        Native.streamChange(0, 0, 0, 0, if (it) 1 else 0, -1)
+                                    }
+                                }
+                            }
+                            Text(stringResource(R.string.display_colour_hint), color = Color.White.copy(alpha = 0.5f), fontSize = 11.sp, lineHeight = 14.sp)
                             Text(
                                 stringResource(R.string.display_now, "${wanted.width}×${wanted.height} · ${wanted.fps} fps · ${wanted.bitrateKbps / 1000} Mbps"),
                                 color = Color.White.copy(alpha = 0.5f), fontSize = 11.sp,
@@ -414,7 +476,7 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
                                     PanelInfoRow(stringResource(R.string.net_fps), if (stats.idle) stringResource(R.string.stream_stats_idle) else "%.0f / %.0f".format(stats.receivedFps, stats.renderedFps))
                                     PanelInfoRow(stringResource(R.string.net_bitrate), "%.1f Mbps".format(stats.mbps))
                                     PanelInfoRow(stringResource(R.string.net_resolution), "${stats.width}×${stats.height} · ${stats.fps} fps")
-                                    PanelInfoRow(stringResource(R.string.net_codec), "${stats.codec.uppercase()} · ${stats.bitrateKbps / 1000} Mbps")
+                                    PanelInfoRow(stringResource(R.string.net_codec), "${stats.codec.uppercase()} · ${stats.bitDepth}-bit · BT.709 · ${stats.bitrateKbps / 1000} Mbps")
                                     PanelInfoRow(stringResource(R.string.net_lost), "${stats.lostFrames} / ${stats.skippedFrames}")
                                     PanelInfoRow(stringResource(R.string.net_fec), "${stats.recoveredShards}")
                                     PanelInfoRow(stringResource(R.string.net_link), wifi?.let { "Wi-Fi ${it.band} · ${it.linkMbps} Mbps · ${it.rssi} dBm" } ?: "USB / —")
@@ -494,9 +556,11 @@ private const val VK_LWIN = 0x5B
 
 private data class Wanted(val width: Int, val height: Int, val fps: Int, val bitrateKbps: Int)
 
-private fun wanted(d: StreamDevice, scale: Int, fpsCap: Int, bitrate: Int): Wanted {
-    val w = (d.width * scale / 100) and 1.inv()
-    val h = (d.height * scale / 100) and 1.inv()
+/** [portrait]: the cap's orientation (that of the PC's virtual display). */
+private fun wanted(d: StreamDevice, scale: Int, fpsCap: Int, bitrate: Int, portrait: Boolean = d.height > d.width): Wanted {
+    val (dw, dh) = if (portrait) minOf(d.width, d.height) to maxOf(d.width, d.height) else maxOf(d.width, d.height) to minOf(d.width, d.height)
+    val w = (dw * scale / 100) and 1.inv()
+    val h = (dh * scale / 100) and 1.inv()
     val fps = if (fpsCap > 0) fpsCap else d.maxFps
     return Wanted(w, h, fps, if (bitrate > 0) bitrate else StreamDevice.defaultBitrateKbps(w, h, fps))
 }

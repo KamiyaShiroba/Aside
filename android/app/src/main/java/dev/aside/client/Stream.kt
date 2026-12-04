@@ -17,6 +17,7 @@ data class StreamStats(
     val height: Int = 0,
     val fps: Int = 0,
     val codec: String = "",
+    val bitDepth: Int = 8,
     val bitrateKbps: Int = 0,
     val receivedFps: Float = 0f,
     val renderedFps: Float = 0f,
@@ -43,6 +44,7 @@ fun parseStreamStats(json: String): StreamStats = runCatching {
         height = o.optInt("height"),
         fps = o.optInt("fps"),
         codec = o.optString("codec"),
+        bitDepth = o.optInt("bitDepth", 8),
         bitrateKbps = o.optInt("bitrateKbps"),
         receivedFps = o.optDouble("receivedFps").toFloat(),
         renderedFps = o.optDouble("renderedFps").toFloat(),
@@ -60,7 +62,7 @@ fun parseStreamStats(json: String): StreamStats = runCatching {
 }.getOrDefault(StreamStats())
 
 /** What this tablet can receive: native screen size, refresh rates, hardware decoders. */
-data class StreamDevice(val width: Int, val height: Int, val refreshRates: List<Int>, val codecs: List<String>) {
+data class StreamDevice(val width: Int, val height: Int, val refreshRates: List<Int>, val codecs: List<String>, val main10: Boolean = false) {
     val maxFps get() = refreshRates.maxOrNull() ?: 60
 
     companion object {
@@ -77,7 +79,7 @@ data class StreamDevice(val width: Int, val height: Int, val refreshRates: List<
                 .map { it.refreshRate.roundToInt() }
                 .distinct()
                 .sorted()
-            return StreamDevice(w, h, rates.ifEmpty { listOf(display.refreshRate.roundToInt()) }, hardwareCodecs())
+            return StreamDevice(w, h, rates.ifEmpty { listOf(display.refreshRate.roundToInt()) }, hardwareCodecs(), hevcMain10())
         }
 
         /** Hardware decoders, preferred first: HEVC (better quality per bit), then H.264. */
@@ -91,6 +93,13 @@ data class StreamDevice(val width: Int, val height: Int, val refreshRates: List<
                 if (has("video/hevc")) add("hevc")
                 if (has("video/avc")) add("h264")
             }.ifEmpty { listOf("h264") }
+        }
+
+        /** A hardware HEVC decoder that does Main10 (10-bit). */
+        private fun hevcMain10(): Boolean = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+            !info.isEncoder && (Build.VERSION.SDK_INT < 29 || info.isHardwareAccelerated) &&
+                info.supportedTypes.any { it.equals("video/hevc", ignoreCase = true) } &&
+                runCatching { info.getCapabilitiesForType("video/hevc").profileLevels.any { it.profile == android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 } }.getOrDefault(false)
         }
 
         /** Default bitrate: ~0.1 bit per pixel at 60 fps, a bit more for higher rates. */

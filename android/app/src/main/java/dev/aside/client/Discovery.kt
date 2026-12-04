@@ -51,6 +51,10 @@ object HostPrefs {
     /** Bitrate in kbps; 0 = automatic. */
     fun bitrate(context: Context, id: String) = prefs(context).getInt("bitrate:$id", 0)
     fun setBitrate(context: Context, id: String, v: Int) = prefs(context).edit().putInt("bitrate:$id", v).apply()
+
+    /** 10-bit colour (HEVC Main10) when the tablet decodes it; on by default (design §8.1). */
+    fun tenBit(context: Context, id: String) = prefs(context).getBoolean("tenBit:$id", true)
+    fun setTenBit(context: Context, id: String, v: Boolean) = prefs(context).edit().putBoolean("tenBit:$id", v).apply()
 }
 
 /** Result of a pairing attempt (aside-client pair::PairResult). */

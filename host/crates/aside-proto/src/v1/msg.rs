@@ -53,6 +53,9 @@ pub enum Msg {
     Started(StreamInfo),
     /// Client -> host: change stream parameters mid-session (§5.4); missing fields stay.
     Stream(StreamChange),
+    /// Host -> client: this device isn't trusted; the PC is asking its user to allow the
+    /// connection (`started` or `error: denied` follows).
+    AwaitingApproval,
     /// Host -> client: new parameters in effect; video with `epoch` starts at a keyframe.
     StreamChanged(StreamInfo),
     /// Either side: input options changed (§5.4).
@@ -121,6 +124,13 @@ pub struct StartRequest {
     pub udp_port: u16,
     #[serde(default)]
     pub view_only: bool,
+    /// The tablet decodes HEVC Main10 and wants it (fewer colour bands).
+    #[serde(default)]
+    pub ten_bit: bool,
+    /// Rotate the virtual display to this orientation first (0 / 90 / 180 / 270, Windows'
+    /// display orientation); None = leave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -141,6 +151,15 @@ pub struct StreamInfo {
     /// AES-128-GCM session key, base64.
     pub key: String,
     pub epoch: u16,
+    /// 8 or 10 (HEVC Main10). Colour is always BT.709; `fullRange` false = limited (16-235).
+    #[serde(default = "eight")]
+    pub bit_depth: u8,
+    #[serde(default)]
+    pub full_range: bool,
+}
+
+fn eight() -> u8 {
+    8
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -154,6 +173,11 @@ pub struct StreamChange {
     pub fps: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bitrate_kbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ten_bit: Option<bool>,
+    /// Rotate the virtual display (0 / 90 / 180 / 270); comes with the matching cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<u32>,
 }
 
 #[cfg(test)]
@@ -167,7 +191,7 @@ mod tests {
         assert_eq!(s, r#"{"t":"hello","proto":1,"app":"0.1.0","deviceId":"d","deviceName":"Pad","caps":[]}"#);
         let e: Msg = serde_json::from_str(r#"{"t":"error","code":"protoUnsupported","message":"x"}"#).unwrap();
         assert_eq!(e, Msg::Error { code: ErrorCode::ProtoUnsupported, message: "x".into() });
-        let st = Msg::Start(StartRequest { width: 3200, height: 2136, fps: 120, bitrate_kbps: 60000, codecs: vec!["hevc".into()], udp_port: 5000, view_only: false });
+        let st = Msg::Start(StartRequest { width: 3200, height: 2136, fps: 120, bitrate_kbps: 60000, codecs: vec!["hevc".into()], udp_port: 5000, view_only: false, ten_bit: false, orientation: None });
         let s = serde_json::to_string(&st).unwrap();
         assert!(s.starts_with(r#"{"t":"start","width":3200"#), "{s}");
         assert_eq!(serde_json::from_str::<Msg>(&s).unwrap(), st);

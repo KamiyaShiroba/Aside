@@ -66,10 +66,13 @@ object Native {
      * Start streaming from a paired host into [surface]. Returns at once; poll [streamStats].
      * [codecs]: hardware decoders, preferred first, comma-separated ("hevc,h264").
      */
-    external fun streamStart(hostId: String, surface: android.view.Surface, width: Int, height: Int, fps: Int, bitrateKbps: Int, codecs: String, viewOnly: Boolean): Boolean
+    external fun streamStart(hostId: String, surface: android.view.Surface, width: Int, height: Int, fps: Int, bitrateKbps: Int, codecs: String, viewOnly: Boolean, tenBit: Boolean): Boolean
     external fun streamStop()
-    /** Change stream parameters mid-session; 0 = unchanged. */
-    external fun streamChange(width: Int, height: Int, fps: Int, bitrateKbps: Int)
+    /**
+     * Change stream parameters mid-session; 0 = unchanged. [tenBit]: -1 unchanged, 0 / 1.
+     * [orientation]: -1 unchanged, else degrees to turn the PC's virtual display to.
+     */
+    external fun streamChange(width: Int, height: Int, fps: Int, bitrateKbps: Int, tenBit: Int = -1, orientation: Int = -1)
     external fun streamViewOnly(on: Boolean)
     /** Trackpad / mouse modes: leave the PC's cursor out of the picture (the tablet draws its own). */
     external fun streamHideCursor(on: Boolean)

@@ -11,7 +11,7 @@ fn main() -> anyhow::Result<()> {
     let stats = Arc::new(Mutex::new((0u32, 0u32, 0u64, Vec::<f64>::new(), Vec::<u8>::new())));
     let s = stats.clone();
     let pipe = VideoPipeline::start(
-        VideoParams { monitor, width: 1920, height: 1080, fps: 60, bitrate_kbps: 16000, codec: Codec::Hevc, full_range: false },
+        VideoParams { monitor, width: 1920, height: 1080, fps: 60, bitrate_kbps: 16000, codec: Codec::Hevc, full_range: false, ten_bit: false },
         move |f| {
             let mut st = s.lock().unwrap();
             st.0 += 1;

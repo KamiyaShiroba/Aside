@@ -109,6 +109,7 @@ fn start(cfg: &StreamConfig, peer: SocketAddr, sock: Arc<UdpSocket>) -> anyhow::
         bitrate_kbps: cfg.bitrate_kbps,
         codec,
         full_range: cfg.encoder_csc_mode & 1 == 1,
+        ten_bit: false,
     };
     let (tx, mut rx) = mpsc::unbounded_channel::<EncodedFrame>();
     let pipeline = VideoPipeline::start(params, move |f| {

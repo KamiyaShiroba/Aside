@@ -159,6 +159,14 @@
     <string name="guide_pointer">Pointer: the whole screen is a touchpad. One finger moves the cursor, tap = left click, two-finger tap = right click, two fingers scroll, tap then touch again and move to drag. The round buttons at the bottom are left / right buttons; drag along the side strip to scroll.</string>
     <string name="guide_virtual">Virtual mouse (touch screen mode): drag the mouse to move the cursor at its tip; its top halves are the left and right buttons, the arrows scroll, the small button is the middle button.</string>
     <string name="guide_pen">Floating ball: drag it to any height on either edge; tap it for this panel. Back gesture exits.</string>
+    <string name="display_ten_bit">10-bit colour</string>
+    <string name="display_ten_bit_hint">Smoother gradients (less banding). HEVC Main10; this tablet decodes it.</string>
+    <string name="display_colour_hint">Colours are sent as sRGB / BT.709 and tagged so the tablet shows them in its own gamut. For colour work, set the tablet\'s screen colour mode to Natural / Standard / sRGB (vivid modes stretch colours).</string>
+    <string name="rotate_title_portrait">Turn the PC\'s screen to portrait too?</string>
+    <string name="rotate_title_landscape">Turn the PC\'s screen back to landscape?</string>
+    <string name="rotate_body">Windows will rearrange the windows on this screen. "Not now" keeps it and only turns the picture on the tablet (with black bars).</string>
+    <string name="rotate_yes">Turn it</string>
+    <string name="rotate_no">Not now</string>
     <string name="settings_input">Input</string>
     <string name="settings_bar_side">Side bar</string>
     <string name="settings_bar_right">Right</string>

@@ -187,6 +187,15 @@ impl Decoder for MediaCodecDecoder {
             AMediaFormat_setInt32(f, cs("vendor.qti-ext-dec-picture-order.enable").as_ptr(), 1);
             AMediaFormat_setInt32(f, cs("vendor.rtc-ext-dec-low-latency.enable").as_ptr(), 1);
             AMediaFormat_setInt32(f, cs("vdec-lowlatency").as_ptr(), 1);
+            // Colour (design §8.2): what the PC encodes - BT.709, SDR, limited or full range.
+            // The decoder tags its output buffers with it, so the system's colour management maps
+            // the picture into the screen's gamut instead of stretching it (wide-gamut panels).
+            AMediaFormat_setInt32(f, cs("color-standard").as_ptr(), 1); // COLOR_STANDARD_BT709
+            AMediaFormat_setInt32(f, cs("color-transfer").as_ptr(), 3); // COLOR_TRANSFER_SDR_VIDEO
+            AMediaFormat_setInt32(f, cs("color-range").as_ptr(), if info.full_range { 1 } else { 2 });
+            if self.hevc && info.bit_depth == 10 {
+                AMediaFormat_setInt32(f, cs("profile").as_ptr(), 2); // HEVCProfileMain10
+            }
             let desc = std::ffi::CStr::from_ptr(AMediaFormat_toString(f)).to_string_lossy().into_owned();
             let st = AMediaCodec_configure(codec.0, f, self.window.0, std::ptr::null_mut(), 0);
             AMediaFormat_delete(f);

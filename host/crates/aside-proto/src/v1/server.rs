@@ -171,6 +171,9 @@ async fn handle(acceptor: tokio_rustls::TlsAcceptor, stream: tokio::net::TcpStre
                     break;
                 }
                 tracing::info!("{device_name} ({peer}) wants to stream: cap {}x{}@{}", request.width, request.height, request.fps);
+                if !trusted {
+                    write_msg(&mut tls, &Msg::AwaitingApproval).await?;
+                }
                 let (out_tx, out_rx) = mpsc::unbounded_channel();
                 let req = SessionRequest { cert: cert.clone(), device_name: device_name.clone(), peer, trusted, request };
                 match info.start_session(req, out_tx).await {

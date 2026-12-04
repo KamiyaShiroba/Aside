@@ -10,7 +10,7 @@ fn main() -> anyhow::Result<()> {
     let (w, h, hz) = monitor.as_deref().and_then(gpu::display_mode).unwrap_or((1920, 1080, 60));
     let (tx, rx) = mpsc::channel::<EncodedFrame>();
     let p = VideoPipeline::start(
-        VideoParams { monitor, width: w & !1, height: h & !1, fps: hz, bitrate_kbps: 60_000, codec: Codec::Hevc, full_range: false },
+        VideoParams { monitor, width: w & !1, height: h & !1, fps: hz, bitrate_kbps: 60_000, codec: Codec::Hevc, full_range: false, ten_bit: false },
         move |f| { let _ = tx.send(f); },
     )?;
     println!("{} (ltr {})", p.description, p.ltr);

@@ -19,7 +19,7 @@ fn main() -> anyhow::Result<()> {
         let (tx, rx) = mpsc::channel::<EncodedFrame>();
         let t = Instant::now();
         let pipe = VideoPipeline::start(
-            VideoParams { monitor: monitor.clone(), width: w & !1, height: h & !1, fps, bitrate_kbps: bitrate, codec: Codec::Hevc, full_range: false },
+            VideoParams { monitor: monitor.clone(), width: w & !1, height: h & !1, fps, bitrate_kbps: bitrate, codec: Codec::Hevc, full_range: false, ten_bit: false },
             move |f| {
                 let _ = tx.send(f);
             },

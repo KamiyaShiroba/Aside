@@ -118,6 +118,9 @@ aside://pair?v=1&id=<主机ID>&n=<电脑名>&a=<IP,IP>&p=<端口>&fp=<主机证�
 - 结束：任一方发 `stop` 或直接关闭控制连接。主机侧会话结束（电脑端点"断开"、出错）时发 `ended` 再关闭。
 - 一台主机同时只有一个会话；已有会话时，新的 `start` 会顶掉旧会话（旧连接收到 `ended`，原因 `replaced`）。
 - 错误码：`notPaired`（未配对）、`denied`（电脑端拒绝）、`unsupportedCodec`、`busy`。
+- **等待电脑允许**（M3.6）：设备未被信任、主机要在电脑端弹窗询问时，先发 `{ "t": "awaitingApproval" }`。平板收到后才显示"等待电脑允许连接"并把等待时间放宽到 60 秒；没收到时只显示"连接中"（首次 20 秒、重连 10 秒超时）。
+- **10 位色深**（M3.6）：`start` 可带 `"tenBit": true`（平板支持 HEVC Main10 且用户打开时），主机用 P010 纹理和 HEVC Main10 编码；不支持时退回 8 位。`started` / `streamChanged` 带 `"bitDepth": 8 | 10` 和 `"fullRange": false`（色彩范围），平板据此设置解码器的 BT.709 / SDR / 色彩范围和 Main10 profile。
+- **方向**（M3.6）：`start` 可带 `"orientation": 0 | 90 | 180 | 270`，主机先把虚拟屏转到这个方向（Windows 显示方向）再读取显示模式；不带则保持不变。
 
 ### 5.2 视频包（UDP，主机 → 平板）
 
@@ -173,7 +176,7 @@ aside://pair?v=1&id=<主机ID>&n=<电脑名>&a=<IP,IP>&p=<端口>&fp=<主机证�
 
 不断开连接，期间平板保留最后一帧画面：
 
-- **分辨率 / 帧率 / 码率**：平板发 `{ "t": "stream", "width": …, "height": …, "fps": …, "bitrateKbps": … }`（字段同 `start`，没给的不变）。主机用新参数**启动一个新的会话进程**（新密钥、新 UDP 端口、`epoch` 加 1），回 `{ "t": "streamChanged", …同 started 的参数…, "epoch": n }`，之后的视频包都带新 `epoch`、从关键帧开始。平板收到后换用新密钥和端口，见到新 `epoch` 的关键帧时重建解码器；旧 `epoch` 的包直接丢弃。
+- **分辨率 / 帧率 / 码率**：平板发 `{ "t": "stream", "width": …, "height": …, "fps": …, "bitrateKbps": … }`（字段同 `start`，没给的不变；也可带 `tenBit`、`orientation`，平板转屏后确认旋转电脑虚拟屏时用 `orientation`）。主机用新参数**启动一个新的会话进程**（新密钥、新 UDP 端口、`epoch` 加 1），回 `{ "t": "streamChanged", …同 started 的参数…, "epoch": n }`，之后的视频包都带新 `epoch`、从关键帧开始。平板收到后换用新密钥和端口，见到新 `epoch` 的关键帧时重建解码器；旧 `epoch` 的包直接丢弃。
   - 不在同一进程里重建编码器：NVIDIA 的 Media Foundation 编码器在同一进程内关掉再新建后，偶发卡死和访问冲突（2026-12-03 实测三次崩溃）；换进程由系统彻底回收资源，切换约 0.5 秒。
   - 每个进程一把新密钥：帧号（nonce 的一部分）在新进程里从 1 重新开始，不能沿用旧密钥。
 - Windows 里改了虚拟显示器的分辨率或刷新率：会话进程通知 daemon 后退出，daemon 按同样方式启动下一个 `epoch`。

@@ -147,6 +147,8 @@ async fn restart_aside(
         if let Some(h) = c.height { link.request.height = h; }
         if let Some(f) = c.fps { link.request.fps = f; }
         if let Some(b) = c.bitrate_kbps { link.request.bitrate_kbps = b; }
+        if let Some(t) = c.ten_bit { link.request.ten_bit = t; }
+        if let Some(o) = c.orientation { link.request.orientation = Some(o); }
     }
     link.epoch = link.epoch.wrapping_add(1).max(2);
     tracing::info!(

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use windows::Win32::Graphics::Direct3D11::D3D11_BIND_RENDER_TARGET;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
 use crate::capture::{BgraRing, Capture};
@@ -27,6 +27,8 @@ pub struct VideoParams {
     pub bitrate_kbps: u32,
     pub codec: Codec,
     pub full_range: bool,
+    /// HEVC Main10 from P010 (fewer colour bands); ignored for H.264.
+    pub ten_bit: bool,
 }
 
 pub struct EncodedFrame {
@@ -187,19 +189,21 @@ fn run(
     let (ow, oh) = (p.width & !1, p.height & !1);
     let ring = Arc::new(Shared(BgraRing::new(&dev, cw, ch, 4)?));
     let mut nv12 = Vec::new();
+    let ten_bit = p.ten_bit && p.codec == Codec::Hevc;
+    let yuv_format = if ten_bit { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 };
     for _ in 0..8 {
-        nv12.push(create_texture(&dev, ow, oh, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET.0 as u32)?);
+        nv12.push(create_texture(&dev, ow, oh, yuv_format, D3D11_BIND_RENDER_TARGET.0 as u32)?);
     }
     let range = if p.full_range { Range::Full } else { Range::Limited };
     let conv = Converter::new(&dev, &ctx, cw, ch, ow, oh, p.fps, range, &ring.0.tex, &nv12)?;
-    let mut enc = Encoder::new(&dev, adapter.luid, p.codec, ow, oh, p.fps, p.bitrate_kbps * 1000, p.full_range)?;
+    let mut enc = Encoder::new(&dev, adapter.luid, p.codec, ow, oh, p.fps, p.bitrate_kbps * 1000, p.full_range, ten_bit)?;
 
     let (tx, rx) = mpsc::channel();
     let cap = Capture::start(&dev, &ctx, mon.hmonitor, ring.clone(), tx, p.fps)?;
     let desc = format!(
-        "{} {}x{} on {} -> {} {} {}x{}@{} {} kbps ({} range)",
+        "{} {}x{} on {} -> {} {} {}x{}@{} {} kbps ({} range, {}-bit)",
         mon.device_name, cw, ch, adapter.name, enc.name, p.codec.name(), ow, oh, p.fps, p.bitrate_kbps,
-        if p.full_range { "full" } else { "limited" }
+        if p.full_range { "full" } else { "limited" }, if ten_bit { 10 } else { 8 }
     );
     tracing::info!("video: {desc}");
     let fit = crate::convert::fit_rect(cw, ch, ow, oh);

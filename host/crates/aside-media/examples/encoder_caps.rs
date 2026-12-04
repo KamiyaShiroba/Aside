@@ -9,7 +9,7 @@ fn main() -> anyhow::Result<()> {
     let adapter = &adapters[mon.adapter_index as usize];
     let (dev, _ctx) = gpu::create_device(&adapter.adapter)?;
     for codec in [Codec::Hevc, Codec::H264] {
-        let enc = encode::Encoder::new(&dev, adapter.luid, codec, 1920, 1080, 60, 20_000_000, false)?;
+        let enc = encode::Encoder::new(&dev, adapter.luid, codec, 1920, 1080, 60, 20_000_000, false, false)?;
         println!("{} ({})", enc.name, codec.name());
         for (name, ok, value) in enc.capabilities() {
             println!("  {name:18} {} {value}", if ok { "supported  " } else { "unsupported" });

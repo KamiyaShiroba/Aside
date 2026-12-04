@@ -69,6 +69,18 @@ fn plan(req: &StartRequest, monitor: Option<&str>) -> Result<(VideoParams, &'sta
             _ => None,
         })
         .context("no common codec (host encodes hevc, h264)")?;
+    // Turn the virtual display first (tablet rotated, design §9.5): the mode read below is then
+    // the rotated one, and so is the capture.
+    if let (Some(m), Some(o)) = (monitor, req.orientation) {
+        match gpu::set_orientation(m, o) {
+            Ok(true) => {
+                tracing::info!("virtual display rotated to {o} degrees");
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!("{e:#}"),
+        }
+    }
     let (vw, vh, vhz) = monitor.and_then(gpu::display_mode).unwrap_or((req.width, req.height, req.fps));
     let scale = (req.width as f64 / vw as f64).min(req.height as f64 / vh as f64).min(1.0);
     let even = |x: f64| ((x as u32) & !1).max(2);
@@ -81,6 +93,7 @@ fn plan(req: &StartRequest, monitor: Option<&str>) -> Result<(VideoParams, &'sta
         bitrate_kbps: req.bitrate_kbps,
         codec,
         full_range: false,
+        ten_bit: req.ten_bit,
     };
     Ok((params, name))
 }
@@ -112,6 +125,8 @@ fn start_video(
         input_port,
         key: key_b64.into(),
         epoch: pk.epoch,
+        bit_depth: if params.ten_bit && params.codec == Codec::Hevc { 10 } else { 8 },
+        full_range: params.full_range,
     };
     // A new stream must open with a keyframe (the pipeline's first frame is one anyway).
     pipeline.request_idr();

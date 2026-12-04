@@ -150,6 +150,41 @@ pub fn display_mode(device_name: &str) -> Option<(u32, u32, u32)> {
     }
 }
 
+/// Rotates a display (0, 90, 180 or 270 degrees, as Windows' display orientation). Width and
+/// height swap between landscape and portrait. Returns whether anything changed.
+pub fn set_orientation(device_name: &str, degrees: u32) -> anyhow::Result<bool> {
+    use windows::Win32::Graphics::Gdi::{
+        ChangeDisplaySettingsExW, CDS_UPDATEREGISTRY, DISP_CHANGE_SUCCESSFUL, DMDO_180, DMDO_270, DMDO_90, DMDO_DEFAULT,
+        DM_DISPLAYORIENTATION, DM_PELSHEIGHT, DM_PELSWIDTH,
+    };
+    let name: Vec<u16> = device_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    if !unsafe { EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool() {
+        anyhow::bail!("display {device_name} not found");
+    }
+    let want = match degrees % 360 {
+        90 => DMDO_90,
+        180 => DMDO_180,
+        270 => DMDO_270,
+        _ => DMDO_DEFAULT,
+    };
+    let cur = unsafe { dm.Anonymous1.Anonymous2.dmDisplayOrientation };
+    if cur == want {
+        return Ok(false);
+    }
+    let portrait = |o| o == DMDO_90 || o == DMDO_270;
+    if portrait(cur) != portrait(want) {
+        std::mem::swap(&mut dm.dmPelsWidth, &mut dm.dmPelsHeight);
+    }
+    dm.Anonymous1.Anonymous2.dmDisplayOrientation = want;
+    dm.dmFields = DM_DISPLAYORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT;
+    let r = unsafe { ChangeDisplaySettingsExW(PCWSTR(name.as_ptr()), Some(&dm), None, CDS_UPDATEREGISTRY, None) };
+    if r != DISP_CHANGE_SUCCESSFUL {
+        anyhow::bail!("rotating {device_name} to {degrees} failed ({})", r.0);
+    }
+    Ok(true)
+}
+
 pub fn display_by_adapter_string(needle: &str) -> Option<String> {
     use windows::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE};
     let needle = needle.to_lowercase();

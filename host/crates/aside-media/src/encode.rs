@@ -97,9 +97,9 @@ pub fn startup() -> Result<()> {
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }
 }
 
-fn enum_activates(luid: LUID, codec: Codec) -> Result<Vec<IMFActivate>> {
+fn enum_activates(luid: LUID, codec: Codec, ten_bit: bool) -> Result<Vec<IMFActivate>> {
     unsafe {
-        let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
+        let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: if ten_bit { MFVideoFormat_P010 } else { MFVideoFormat_NV12 } };
         let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: codec.subtype() };
         let mut attrs = None;
         MFCreateAttributes(&mut attrs, 1)?;
@@ -146,7 +146,7 @@ fn friendly_name(a: &IMFActivate) -> String {
 }
 
 pub fn list_encoders(luid: LUID, codec: Codec) -> Vec<String> {
-    enum_activates(luid, codec)
+    enum_activates(luid, codec, false)
         .map(|v| v.iter().map(friendly_name).collect())
         .unwrap_or_default()
 }
@@ -190,9 +190,12 @@ impl Encoder {
         fps: u32,
         bitrate_bps: u32,
         full_range: bool,
+        ten_bit: bool,
     ) -> Result<Self> {
+        // 10-bit is HEVC Main10 only (H.264 High 10 has no hardware decoders on tablets).
+        let ten_bit = ten_bit && codec == Codec::Hevc;
         unsafe {
-            let activates = enum_activates(luid, codec)?;
+            let activates = enum_activates(luid, codec, ten_bit)?;
             let activate = activates
                 .first()
                 .ok_or_else(|| windows::core::Error::new(MF_E_NOT_FOUND, "no hardware encoder MFT for this adapter/codec"))?;
@@ -262,7 +265,8 @@ impl Encoder {
                 // the encoder kept level 5.1 and switched to High tier above 40 Mbps - many mobile
                 // decoders only support Main tier and rejected every keyframe (M2.5 tablet test).
                 let level = hevc_main_tier_level(w, h, fps, bitrate_bps / 1000);
-                let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8.0 as u32);
+                let profile = if ten_bit { eAVEncH265VProfile_Main_420_10 } else { eAVEncH265VProfile_Main_420_8 };
+                let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile.0 as u32);
                 let _ = out_type.SetUINT32(&MF_MT_MPEG2_LEVEL, level);
             }
             out_type.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
@@ -281,7 +285,7 @@ impl Encoder {
 
             let in_type = MFCreateMediaType()?;
             in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            in_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+            in_type.SetGUID(&MF_MT_SUBTYPE, if ten_bit { &MFVideoFormat_P010 } else { &MFVideoFormat_NV12 })?;
             in_type.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
             in_type.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
             in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;

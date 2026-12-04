@@ -117,7 +117,7 @@ fn main() -> anyhow::Result<()> {
     let log: Arc<Mutex<Vec<(FrameKind, usize, bool, Vec<u8>, Vec<u8>)>>> = Default::default();
     let l = log.clone();
     let pipe = VideoPipeline::start(
-        VideoParams { monitor, width: w, height: h, fps: 60, bitrate_kbps: kbps, codec: Codec::Hevc, full_range: false },
+        VideoParams { monitor, width: w, height: h, fps: 60, bitrate_kbps: kbps, codec: Codec::Hevc, full_range: false, ten_bit: false },
         move |f| { let types = nal_types(&f.data); let head = f.data.iter().take(400).copied().collect(); l.lock().unwrap().push((f.kind, f.data.len(), f.keyframe, types, head)) },
     )?;
     println!("{}", pipe.description);

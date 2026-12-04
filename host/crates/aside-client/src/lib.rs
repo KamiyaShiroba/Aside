@@ -159,6 +159,7 @@ mod jni_api {
         bitrate_kbps: jni::sys::jint,
         codecs: JString,
         view_only: jni::sys::jboolean,
+        ten_bit: jni::sys::jboolean,
     ) -> jni::sys::jboolean {
         let Some(core) = super::core() else { return 0 };
         let id = string(&mut env, &host_id);
@@ -178,6 +179,8 @@ mod jni_api {
             codecs,
             udp_port: 0,
             view_only: view_only != 0,
+            ten_bit: ten_bit != 0,
+            orientation: None,
         };
         let mut slot = STREAM.lock().unwrap();
         // A previous stream (if any) stops before the new one takes the surface.
@@ -193,12 +196,23 @@ mod jni_api {
         }
     }
 
-    /// Change parameters mid-stream; 0 = unchanged.
+    /// Change parameters mid-stream; 0 = unchanged. `ten_bit`: -1 unchanged, 0 / 1.
+    /// `orientation`: -1 unchanged, else degrees to rotate the virtual display to.
     #[no_mangle]
-    pub extern "system" fn Java_dev_aside_client_Native_streamChange(_env: JNIEnv, _class: JClass, width: jni::sys::jint, height: jni::sys::jint, fps: jni::sys::jint, bitrate_kbps: jni::sys::jint) {
+    pub extern "system" fn Java_dev_aside_client_Native_streamChange(
+        _env: JNIEnv, _class: JClass, width: jni::sys::jint, height: jni::sys::jint, fps: jni::sys::jint, bitrate_kbps: jni::sys::jint,
+        ten_bit: jni::sys::jint, orientation: jni::sys::jint,
+    ) {
         let some = |v: jni::sys::jint| (v > 0).then_some(v as u32);
         if let Some(s) = STREAM.lock().unwrap().as_ref() {
-            s.change(aside_proto::v1::msg::StreamChange { width: some(width), height: some(height), fps: some(fps), bitrate_kbps: some(bitrate_kbps) });
+            s.change(aside_proto::v1::msg::StreamChange {
+                width: some(width),
+                height: some(height),
+                fps: some(fps),
+                bitrate_kbps: some(bitrate_kbps),
+                ten_bit: (ten_bit >= 0).then_some(ten_bit == 1),
+                orientation: (orientation >= 0).then_some(orientation as u32),
+            });
         }
     }
 

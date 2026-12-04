@@ -158,6 +158,14 @@
     <string name="guide_pointer">鼠标指针：整块屏幕当触控板。单指移动光标，轻点 = 左键，双指轻点 = 右键，双指滑动滚动，轻点后再按住移动即可拖拽。底部两个圆形按钮是左右键，侧边长条上下拖动可以滚动。</string>
     <string name="guide_virtual">虚拟鼠标（屏幕触控模式下）：拖动鼠标，光标跟着它的尖端走；上半部左右两边是左右键，中间箭头滚动，小按钮是中键。</string>
     <string name="guide_pen">悬浮球：可以拖到左右两侧的任意高度，点它打开本面板。返回手势退出。</string>
+    <string name="display_ten_bit">10 位色深</string>
+    <string name="display_ten_bit_hint">渐变更平滑，减少色带（HEVC Main10，本平板支持）。</string>
+    <string name="display_colour_hint">画面按 sRGB / BT.709 传输并正确标记，平板会按自己的色域显示。做设计、画画时，建议把平板屏幕色彩模式设为"原色 / 标准 / sRGB"（鲜艳模式会拉伸颜色）。</string>
+    <string name="rotate_title_portrait">要把电脑上的这块屏幕也转成纵向吗？</string>
+    <string name="rotate_title_landscape">要把电脑上的这块屏幕转回横向吗？</string>
+    <string name="rotate_body">Windows 会重新排列这块屏幕上的窗口。选"不用"则保持不变，只在平板上旋转显示（留黑边）。</string>
+    <string name="rotate_yes">旋转</string>
+    <string name="rotate_no">不用</string>
     <string name="settings_input">输入</string>
     <string name="settings_bar_side">快捷栏位置</string>
     <string name="settings_bar_right">右侧</string>
