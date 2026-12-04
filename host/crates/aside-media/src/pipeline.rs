@@ -99,6 +99,8 @@ pub struct VideoPipeline {
     idr: Arc<AtomicBool>,
     /// Pending recovery request: long-term slot + 1 (0 = none).
     recover: Arc<std::sync::atomic::AtomicU32>,
+    /// Capture the mouse cursor into the picture.
+    cursor: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     pub description: String,
     pub geometry: Geometry,
@@ -120,17 +122,23 @@ impl VideoPipeline {
         let idr = Arc::new(AtomicBool::new(false));
         let recover = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(String, Geometry, bool)>>();
-        let (s, i, rc) = (stop.clone(), idr.clone(), recover.clone());
+        let cursor = Arc::new(AtomicBool::new(true));
+        let (s, i, rc, cur) = (stop.clone(), idr.clone(), recover.clone(), cursor.clone());
         let thread = std::thread::Builder::new()
             .name("aside-video".into())
             .spawn(move || {
-                if let Err(e) = run(params, sink, s, i, rc, &ready_tx) {
+                if let Err(e) = run(params, sink, s, i, rc, cur, &ready_tx) {
                     tracing::error!("video pipeline stopped: {e:#}");
                     let _ = ready_tx.send(Err(e));
                 }
             })?;
         let (description, geometry, ltr) = ready_rx.recv().map_err(|_| anyhow!("video thread exited during start-up"))??;
-        Ok(Self { stop, idr, recover, thread: Some(thread), description, geometry, ltr })
+        Ok(Self { stop, idr, recover, cursor, thread: Some(thread), description, geometry, ltr })
+    }
+
+    /// Show or hide the mouse cursor in the picture (hidden while the tablet draws its own).
+    pub fn set_cursor(&self, on: bool) {
+        self.cursor.store(on, Ordering::Release);
     }
 
     /// Encode the next frame from long-term reference `slot` (see `EncodedFrame::recovery`).
@@ -158,6 +166,7 @@ fn run(
     stop: Arc<AtomicBool>,
     idr: Arc<AtomicBool>,
     recover: Arc<std::sync::atomic::AtomicU32>,
+    cursor: Arc<AtomicBool>,
     ready: &mpsc::Sender<Result<(String, Geometry, bool)>>,
 ) -> Result<()> {
     unsafe {
@@ -227,7 +236,14 @@ fn run(
     let mut refines_left = 0u8;
     let mut recent: std::collections::VecDeque<Instant> = std::collections::VecDeque::new();
 
+    let mut cursor_on = true;
     while !stop.load(Ordering::Acquire) {
+        let want_cursor = cursor.load(Ordering::Acquire);
+        if want_cursor != cursor_on {
+            cap.set_cursor(want_cursor);
+            cursor_on = want_cursor;
+            tracing::info!("cursor in picture: {want_cursor}");
+        }
         while let Some(ev) = enc.poll_event()? {
             match ev {
                 Event::NeedInput => need_input += 1,

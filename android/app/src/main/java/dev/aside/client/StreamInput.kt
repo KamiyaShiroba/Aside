@@ -13,6 +13,23 @@ import kotlin.math.roundToInt
  * Coordinates are normalised to the view, which shows exactly the video frame.
  */
 class StreamInput(private val view: View, private val allowed: () -> Boolean) {
+    /** What fingers do (touch / pointer); pen, keyboard and touchpad are unaffected. */
+    @Volatile
+    var mode = InputMode.TOUCH
+        set(v) {
+            if (field == v) return
+            cancelFingers()
+            field = v
+        }
+
+    /** Trackpad mode speed (InputPrefs). */
+    @Volatile
+    var trackpadSpeed = 1.5f
+
+    /** Where the tablet-drawn cursor is (0..1 of the picture), for pointer / virtual mouse. */
+    var onCursor: ((Float, Float) -> Unit)? = null
+    private var cursorX = 0.5f
+    private var cursorY = 0.5f
     /** When the pen was last in range: fingers are ignored meanwhile (palm rejection). */
     private var penSeenAt = 0L
     /** Finger contacts currently down on the PC (cancelled when the pen shows up). */
@@ -83,6 +100,10 @@ class StreamInput(private val view: View, private val allowed: () -> Boolean) {
     // ---- fingers ----
 
     private fun touch(e: MotionEvent) {
+        when (mode) {
+            InputMode.TRACKPAD -> return trackpadFingers(e)
+            InputMode.TOUCH -> {}
+        }
         if (penActive()) {
             cancelFingers()
             return
@@ -132,6 +153,104 @@ class StreamInput(private val view: View, private val allowed: () -> Boolean) {
         Native.inputTouch(TOUCH_CANCEL_ALL, 0, 0f, 0f, 0f, 0f, 0f, -1)
     }
 
+    // ---- trackpad / mouse modes (fingers drive a cursor) ----
+
+    private fun moveCursorTo(x: Float, y: Float) {
+        cursorX = x.coerceIn(0f, 1f)
+        cursorY = y.coerceIn(0f, 1f)
+        // Absolute positions computed here: the tablet-drawn cursor and the PC's stay in step
+        // (no Windows pointer acceleration), and the cursor stays on this screen.
+        Native.inputMouseMove(cursorX, cursorY)
+        onCursor?.invoke(cursorX, cursorY)
+    }
+
+    private var tpLastX = 0f
+    private var tpLastY = 0f
+    private var tpDownAt = 0L
+    private var tpMoved = 0f
+    private var tpMaxFingers = 0
+    private var tpLastTapAt = 0L
+    private var tpDragging = false
+    private var tpScrollRest = 0f
+
+    private fun trackpadFingers(e: MotionEvent) {
+        val x = e.getX(0)
+        val y = e.getY(0)
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                tpLastX = x; tpLastY = y
+                val now = SystemClock.uptimeMillis()
+                // Tap, then touch again and move: drag with the left button held.
+                if (now - tpLastTapAt < DOUBLE_TAP_MS) {
+                    tpDragging = true
+                    Native.inputMouseButton(1, true)
+                }
+                tpDownAt = now
+                tpMoved = 0f
+                tpMaxFingers = 1
+            }
+            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> {
+                tpLastX = x; tpLastY = y
+                tpMaxFingers = maxOf(tpMaxFingers, e.pointerCount)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = x - tpLastX
+                val dy = y - tpLastY
+                tpLastX = x; tpLastY = y
+                tpMoved += kotlin.math.abs(dx) + kotlin.math.abs(dy)
+                if (e.pointerCount >= 2) {
+                    tpScrollRest += -dy * FINGER_SCROLL
+                    val v = tpScrollRest.toInt()
+                    tpScrollRest -= v
+                    if (v != 0) Native.inputScroll(v, 0)
+                } else {
+                    val w = view.width.coerceAtLeast(1)
+                    val h = view.height.coerceAtLeast(1)
+                    moveCursorTo(cursorX + dx / w * trackpadSpeed, cursorY + dy / h * trackpadSpeed)
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (tpDragging) {
+                    tpDragging = false
+                    Native.inputMouseButton(1, false)
+                } else if (e.actionMasked == MotionEvent.ACTION_UP && SystemClock.uptimeMillis() - tpDownAt < TAP_MS && tpMoved < TAP_SLOP_PX) {
+                    val button = if (tpMaxFingers >= 2) 3 else 1
+                    Native.inputMouseButton(button, true)
+                    Native.inputMouseButton(button, false)
+                    if (button == 1) tpLastTapAt = SystemClock.uptimeMillis()
+                }
+            }
+        }
+    }
+
+    /** Virtual mouse: put the cursor at (x, y) (0..1 of the picture). */
+    fun cursorTo(x: Float, y: Float) {
+        if (!allowed()) return
+        moveCursorTo(x, y)
+        Native.inputFlush()
+    }
+
+    /** Floating mouse buttons (virtual mouse, pointer mode). */
+    fun mouseButton(button: Int, down: Boolean) {
+        if (!allowed()) return
+        Native.inputMouseButton(button, down)
+        Native.inputFlush()
+    }
+
+    fun scroll(notches: Int) {
+        if (!allowed()) return
+        Native.inputScroll(notches * 120, 0)
+        Native.inputFlush()
+    }
+
+    /** A key combination, e.g. Win+D from the side bar: press in order, release in reverse. */
+    fun combo(vararg vks: Int) {
+        if (!allowed()) return
+        for (k in vks) Native.inputKey(k, true, 0)
+        for (k in vks.reversed()) Native.inputKey(k, false, 0)
+        Native.inputFlush()
+    }
+
     // ---- pen ----
 
     private fun penActive() = SystemClock.uptimeMillis() - penSeenAt < PALM_GRACE_MS
@@ -177,6 +296,8 @@ class StreamInput(private val view: View, private val allowed: () -> Boolean) {
     // ---- mouse ----
 
     private var mouseButtons = 0
+    private var lastAbsX = Float.NaN
+    private var lastAbsY = Float.NaN
 
     private fun mouse(e: MotionEvent) {
         // Touchpad two-finger swipe (Android 14+): the system reports it as a gesture on the
@@ -196,7 +317,16 @@ class StreamInput(private val view: View, private val allowed: () -> Boolean) {
                 Native.inputScroll(v, h)
                 return
             }
-            else -> Native.inputMouseMove(nx(e.x), ny(e.y))
+            else -> {
+                // Only real movement: Android repeats the pointer's (unchanged) position now and
+                // then, and forwarding that kept snapping the PC's own mouse back about once a
+                // second after the tablet's touchpad / mouse was left alone.
+                if (e.x != lastAbsX || e.y != lastAbsY) {
+                    lastAbsX = e.x
+                    lastAbsY = e.y
+                    Native.inputMouseMove(nx(e.x), ny(e.y))
+                }
+            }
         }
         // Buttons: compare with what the PC has.
         val now = e.buttonState
@@ -385,6 +515,11 @@ class StreamInput(private val view: View, private val allowed: () -> Boolean) {
         /** A touchpad touch shorter than this, moving less than TAP_SLOP, is a click. */
         const val TAP_MS = 180L
         const val TAP_SLOP = 12f
+        /** Trackpad mode on the touchscreen: tap / double-tap timing and slop in screen pixels. */
+        const val DOUBLE_TAP_MS = 250L
+        const val TAP_SLOP_PX = 24f
+        /** Two-finger scroll on the touchscreen: wheel units per pixel. */
+        const val FINGER_SCROLL = 1.2f
 
         private val MOUSE_BUTTONS = listOf(
             MotionEvent.BUTTON_PRIMARY to 1,

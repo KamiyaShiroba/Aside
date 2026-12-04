@@ -6,6 +6,8 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import dev.aside.client.BarSide
+import dev.aside.client.InputPrefs
 import dev.aside.client.KeyService
 import dev.aside.client.PenAction
 import dev.aside.client.PenButton
@@ -51,6 +53,16 @@ fun SettingsScreen() {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item { Text(stringResource(R.string.settings_title), fontSize = 30.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 8.dp)) }
+            item { SectionTitle(stringResource(R.string.settings_input)) }
+            item {
+                Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface) {
+                    Column {
+                        BarSideRow()
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(start = 20.dp))
+                        TrackpadSpeedRow()
+                    }
+                }
+            }
             item { SectionTitle(stringResource(R.string.settings_keyboard)) }
             item { KeyPassThroughRow() }
             item {
@@ -107,6 +119,55 @@ private fun KeyPassThroughRow() {
                 fontSize = 15.sp,
             )
         }
+    }
+}
+
+@Composable
+private fun BarSideRow() {
+    val context = LocalContext.current
+    var side by remember { mutableStateOf(InputPrefs.barSide(context)) }
+    var open by remember { mutableStateOf(false) }
+    val label = { b: BarSide -> when (b) {
+        BarSide.RIGHT -> R.string.settings_bar_right
+        BarSide.LEFT -> R.string.settings_bar_left
+        BarSide.HIDDEN -> R.string.settings_bar_hidden
+    } }
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 60.dp).clickable { open = true }.padding(horizontal = 20.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(stringResource(R.string.settings_bar_side), fontSize = 16.sp, modifier = Modifier.weight(1f))
+        Box {
+            Text(stringResource(label(side)), color = MaterialTheme.colorScheme.primary, fontSize = 15.sp)
+            DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                BarSide.entries.forEach { b ->
+                    DropdownMenuItem(
+                        text = { Text(stringResource(label(b))) },
+                        onClick = { side = b; InputPrefs.setBarSide(context, b); open = false },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrackpadSpeedRow() {
+    val context = LocalContext.current
+    var speed by remember { mutableStateOf(InputPrefs.trackpadSpeed(context)) }
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 20.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(stringResource(R.string.settings_trackpad_speed), fontSize = 16.sp, modifier = Modifier.weight(1f))
+        androidx.compose.material3.Slider(
+            value = speed,
+            onValueChange = { speed = (it * 10).toInt() / 10f },
+            onValueChangeFinished = { InputPrefs.setTrackpadSpeed(context, speed) },
+            valueRange = 0.5f..4f,
+            modifier = Modifier.widthIn(max = 280.dp).weight(1f),
+        )
+        Text("%.1f×".format(speed), fontSize = 15.sp, modifier = Modifier.padding(start = 12.dp).widthIn(min = 40.dp))
     }
 }
 

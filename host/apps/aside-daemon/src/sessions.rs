@@ -90,6 +90,7 @@ fn input_options(settings: &SettingsStore, clients: &ClientStore, cert: Option<&
         // Moonlight clients have no view-only switch of their own; Aside clients send it (M3.3).
         view_only: false,
         block_input: cert.and_then(|c| clients.is_paired_cert(c)).is_some_and(|c| c.block_input),
+        hide_cursor: false,
         trackpad_speed: cfg.trackpad_speed,
         pen_cursor: cfg.pen_cursor,
     }
@@ -310,9 +311,10 @@ pub async fn run(
                                 }
                             }
                         }
-                        Msg::Options { view_only: Some(v), .. } => {
+                        Msg::Options { view_only, hide_cursor, .. } => {
                             let mut input = r.input.clone();
-                            input.view_only = v;
+                            if let Some(v) = view_only { input.view_only = v; }
+                            if let Some(h) = hide_cursor { input.hide_cursor = h; }
                             push_input(r, input).await;
                         }
                         Msg::Stop => {
@@ -339,11 +341,12 @@ pub async fn run(
                 Some(ManagerCmd::InputChanged) => {
                     if let Some(r) = running.as_mut() {
                         let mut input = input_options(&settings, &clients, r.cert.as_deref());
-                        // The tablet's own view-only switch stays as it set it.
+                        // The tablet's own choices stay as it set them.
                         input.view_only = r.input.view_only;
+                        input.hide_cursor = r.input.hide_cursor;
                         if let Some(a) = &r.aside {
                             if input.block_input != r.input.block_input {
-                                let _ = a.out.send(Msg::Options { view_only: None, input_blocked: Some(input.block_input) });
+                                let _ = a.out.send(Msg::Options { view_only: None, input_blocked: Some(input.block_input), hide_cursor: None });
                             }
                         }
                         if serde_json::to_string(&input).ok() != serde_json::to_string(&r.input).ok() {
@@ -387,6 +390,11 @@ pub async fn run(
                         SessionEvent::AsideStreamChanged(info) => {
                             if let Some(a) = running.as_ref().and_then(|r| r.aside.as_ref()) {
                                 let _ = a.out.send(Msg::StreamChanged(info));
+                            }
+                        }
+                        SessionEvent::Cursor(c) => {
+                            if let Some(a) = running.as_ref().and_then(|r| r.aside.as_ref()) {
+                                let _ = a.out.send(Msg::Cursor(c));
                             }
                         }
                         SessionEvent::AsideRestart { reason } => {

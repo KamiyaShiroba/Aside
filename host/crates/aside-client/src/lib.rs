@@ -203,6 +203,32 @@ mod jni_api {
     }
 
     #[no_mangle]
+    pub extern "system" fn Java_dev_aside_client_Native_streamHideCursor(_env: JNIEnv, _class: JClass, on: jni::sys::jboolean) {
+        if let Some(s) = STREAM.lock().unwrap().as_ref() {
+            s.set_hide_cursor(on != 0);
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_dev_aside_client_Native_streamCursorSerial(_env: JNIEnv, _class: JClass) -> jni::sys::jint {
+        STREAM.lock().unwrap().as_ref().map(|s| s.cursor_serial() as i32).unwrap_or(0)
+    }
+
+    /// The PC's cursor: [visible u8][width, height, hotX, hotY as i32 LE][premultiplied RGBA];
+    /// empty when there is none yet.
+    #[no_mangle]
+    pub extern "system" fn Java_dev_aside_client_Native_streamCursor(env: JNIEnv, _class: JClass) -> jni::sys::jbyteArray {
+        let c = STREAM.lock().unwrap().as_ref().and_then(|s| s.cursor());
+        let mut out = Vec::new();
+        if let Some((visible, w, h, hx, hy, rgba)) = c {
+            out.push(visible as u8);
+            for v in [w, h, hx, hy] { out.extend_from_slice(&(v as i32).to_le_bytes()); }
+            out.extend_from_slice(&rgba);
+        }
+        env.byte_array_from_slice(&out).map(|a| a.into_raw()).unwrap_or(std::ptr::null_mut())
+    }
+
+    #[no_mangle]
     pub extern "system" fn Java_dev_aside_client_Native_streamViewOnly(_env: JNIEnv, _class: JClass, on: jni::sys::jboolean) {
         if let Some(s) = STREAM.lock().unwrap().as_ref() {
             s.set_view_only(on != 0);

@@ -15,6 +15,7 @@ use aside_proto::rtsp::{serve_pings, StreamState, CONTROL_PORT, VIDEO_PORT};
 use tokio::net::UdpSocket;
 
 mod aside;
+mod cursor;
 mod input;
 mod qos;
 mod stream;

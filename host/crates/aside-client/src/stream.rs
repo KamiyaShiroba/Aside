@@ -104,6 +104,10 @@ struct Shared {
     keying_version: AtomicU32,
     /// Out of sync after a loss: waiting for a keyframe or a recovery frame.
     want_idr: AtomicBool,
+    hide_cursor: AtomicBool,
+    /// The PC's cursor (latest `cursor` message) and a counter bumped on every change.
+    cursor: Mutex<Option<aside_proto::v1::msg::CursorShape>>,
+    cursor_serial: AtomicU32,
     /// Last frame handed to the decoder with nothing missing before it (0 = none since the
     /// keying started). The PC recovers from a long-term reference at or before it.
     last_good: AtomicU32,
@@ -201,7 +205,28 @@ impl Stream {
     }
 
     pub fn set_view_only(&self, v: bool) {
-        let _ = self.cmds.send(Msg::Options { view_only: Some(v), input_blocked: None });
+        let _ = self.cmds.send(Msg::Options { view_only: Some(v), input_blocked: None, hide_cursor: None });
+    }
+
+    /// The tablet draws the cursor itself (trackpad / virtual mouse): keep it out of the picture.
+    /// Remembered and sent again after a reconnect.
+    pub fn set_hide_cursor(&self, h: bool) {
+        self.shared.hide_cursor.store(h, Ordering::Release);
+        let _ = self.cmds.send(Msg::Options { view_only: None, input_blocked: None, hide_cursor: Some(h) });
+    }
+
+    /// Bumped whenever the PC's cursor changes (cheap to poll).
+    pub fn cursor_serial(&self) -> u32 {
+        self.shared.cursor_serial.load(Ordering::Acquire)
+    }
+
+    /// The PC's cursor: (visible, width, height, hot x, hot y, premultiplied RGBA).
+    pub fn cursor(&self) -> Option<(bool, u32, u32, u32, u32, Vec<u8>)> {
+        use base64::Engine;
+        let c = self.shared.cursor.lock().unwrap().clone()?;
+        let rgba = base64::engine::general_purpose::STANDARD.decode(&c.rgba).ok()?;
+        if rgba.len() != (c.width * c.height * 4) as usize { return None; }
+        Some((c.visible, c.width, c.height, c.hot_x, c.hot_y, rgba))
     }
 
     /// Ends the session (sends `stop`, closes everything).
@@ -235,6 +260,9 @@ pub fn start(core: &'static Core, host_id: &str, req: StartRequest, decoder: Box
         keying: Mutex::new(None),
         keying_version: AtomicU32::new(0),
         want_idr: AtomicBool::new(true),
+        hide_cursor: AtomicBool::new(false),
+        cursor: Mutex::new(None),
+        cursor_serial: AtomicU32::new(0),
         last_good: AtomicU32::new(0),
         last_video_ms: AtomicU64::new(0),
         t0: Instant::now(),
@@ -444,6 +472,10 @@ async fn control(core: &'static Core, host_id: &str, mut req: StartRequest, deco
                         break 'session Err(e);
                     }
                     send_feedback(&udp, &shared, media::KIND_KEEPALIVE);
+                    // A new session on the PC: repeat the tablet's cursor choice.
+                    if shared.hide_cursor.load(Ordering::Acquire) {
+                        let _ = write_msg(&mut conn.wr, &Msg::Options { view_only: None, input_blocked: None, hide_cursor: Some(true) }).await;
+                    }
                     shared.stats.lock().unwrap().reconnecting = false;
                     continue 'session;
                 }
@@ -493,6 +525,15 @@ async fn run_conn(conn: &mut Conn, udp: &UdpSocket, shared: &Shared, cmds: &mut 
                     apply_info(shared, udp, conn.addr, info, false)?;
                 }
                 Some(Msg::Options { input_blocked: Some(b), .. }) => shared.stats.lock().unwrap().input_blocked = b,
+                Some(Msg::Cursor(c)) => {
+                    let mut cur = shared.cursor.lock().unwrap();
+                    // Visibility-only updates keep the previous image.
+                    let rgba = if c.rgba.is_empty() { cur.as_ref().map(|p| p.rgba.clone()).unwrap_or_default() } else { c.rgba.clone() };
+                    let keep = if c.rgba.is_empty() { cur.as_ref().map(|p| (p.width, p.height, p.hot_x, p.hot_y)) } else { None };
+                    let (width, height, hot_x, hot_y) = keep.unwrap_or((c.width, c.height, c.hot_x, c.hot_y));
+                    *cur = Some(aside_proto::v1::msg::CursorShape { visible: c.visible, width, height, hot_x, hot_y, rgba });
+                    shared.cursor_serial.fetch_add(1, Ordering::AcqRel);
+                }
                 Some(Msg::Ended { reason }) => {
                     if reason.starts_with("error") {
                         // The PC side failed (e.g. a crashed session process): start it again.

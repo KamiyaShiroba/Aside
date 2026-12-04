@@ -8,6 +8,13 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.NetworkCheck
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,6 +31,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.QueryStats
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.TouchApp
+import androidx.compose.material.icons.outlined.Swipe
+import androidx.compose.material.icons.outlined.Mouse
+import androidx.compose.material.icons.outlined.DesktopWindows
+import androidx.compose.material.icons.outlined.Dashboard
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.automirrored.outlined.Logout
+import dev.aside.client.BarSide
+import dev.aside.client.InputMode
+import dev.aside.client.InputPrefs
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -77,7 +94,6 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
     val device = remember { StreamDevice.of(activity) }
     var stats by remember { mutableStateOf(StreamStats()) }
     var showStats by rememberSaveable { mutableStateOf(false) }
-    var showMenu by remember { mutableStateOf(false) }
     // This tablet's choices for this PC (resolution %, fps cap, bitrate), applied live.
     var scale by remember { mutableIntStateOf(HostPrefs.scale(context, host.id)) }
     var fpsCap by remember { mutableIntStateOf(HostPrefs.fps(context, host.id)) }
@@ -88,6 +104,45 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
     val wanted = wanted(device, scale, fpsCap, bitrate)
     // Bumped by "Try again": recreates the SurfaceView, which restarts the stream.
     var attempt by remember { mutableIntStateOf(0) }
+    // Side bar, input mode and the tablet-drawn cursor (design §9.7).
+    var railOpen by remember { mutableStateOf(false) }
+    var panelOpen by remember { mutableStateOf(false) }
+    val barSide = remember { InputPrefs.barSide(context) }
+    var ballLeft by remember { mutableStateOf(barSide == BarSide.LEFT) }
+    var ballY by remember { mutableStateOf(InputPrefs.ballY(context)) }
+    var mode by remember { mutableStateOf(InputPrefs.mode(context)) }
+    var virtualMouse by remember { mutableStateOf(InputPrefs.virtualMouse(context)) }
+    var pointerSpeed by remember { mutableStateOf(InputPrefs.trackpadSpeed(context)) }
+    var page by remember { mutableStateOf(PanelPage.MAIN) }
+    var cursor by remember { mutableStateOf(androidx.compose.ui.geometry.Offset(0.5f, 0.5f)) }
+    var cursorImage by remember { mutableStateOf<CursorImage?>(null) }
+    var cursorVisible by remember { mutableStateOf(true) }
+    var videoWidthPx by remember { mutableIntStateOf(0) }
+    var input by remember { mutableStateOf<StreamInput?>(null) }
+    val ownCursor = mode == InputMode.TRACKPAD || virtualMouse
+    // Push the mode to the input handler, and keep the PC's cursor out of the picture while
+    // the tablet draws its own (sent again after a reconnect by the core).
+    LaunchedEffect(mode, pointerSpeed, input, ownCursor, stats.state == "streaming") {
+        input?.let { it.mode = mode; it.trackpadSpeed = pointerSpeed }
+        if (stats.state == "streaming") Native.streamHideCursor(ownCursor)
+    }
+
+    // The PC's own cursor (theme, shape) for the tablet-drawn one.
+    LaunchedEffect(ownCursor, stats.state == "streaming") {
+        if (!ownCursor || stats.state != "streaming") return@LaunchedEffect
+        var seen = -1
+        while (true) {
+            val serial = Native.streamCursorSerial()
+            if (serial != seen) {
+                seen = serial
+                withContext(Dispatchers.Default) { decodeCursor(Native.streamCursor()) }?.let { (visible, image) ->
+                    cursorVisible = visible
+                    if (image != null) cursorImage = image
+                }
+            }
+            delay(30)
+        }
+    }
 
     BackHandler { onExit() }
 
@@ -134,14 +189,17 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
     Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
         // Keep the picture's aspect ratio (letterbox when it differs from the screen).
         val video = if (stats.width > 0 && stats.height > 0) Modifier.aspectRatio(stats.width.toFloat() / stats.height) else Modifier.fillMaxSize()
+        Box(video.onSizeChanged { videoWidthPx = it.width }) {
         androidx.compose.runtime.key(attempt) {
             AndroidView(
                 factory = { ctx ->
                     SurfaceView(ctx).apply {
-                        val input = StreamInput(this) { inputAllowed.value }.also { it.attach() }
+                        val si = StreamInput(this) { inputAllowed.value }.also { it.attach() }
+                        si.onCursor = { x, y -> cursor = androidx.compose.ui.geometry.Offset(x, y) }
+                        input = si
                         addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
                             override fun onViewAttachedToWindow(v: android.view.View) {}
-                            override fun onViewDetachedFromWindow(v: android.view.View) = input.detach()
+                            override fun onViewDetachedFromWindow(v: android.view.View) = si.detach()
                         })
                         holder.addCallback(object : SurfaceHolder.Callback {
                             override fun surfaceCreated(h: SurfaceHolder) {
@@ -157,8 +215,21 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
                         })
                     }
                 },
-                modifier = video,
+                modifier = Modifier.fillMaxSize(),
             )
+        }
+            if (ownCursor && cursorVisible && stats.state == "streaming") {
+                LocalCursor(cursor.x, cursor.y, cursorImage, if (stats.width > 0) videoWidthPx.toFloat() / stats.width else 1f)
+            }
+            if (mode == InputMode.TOUCH && virtualMouse && stats.state == "streaming" && !railOpen) {
+                VirtualMouse(
+                    cursor.x, cursor.y,
+                    onMove = { x, y -> input?.cursorTo(x, y) },
+                    onButton = { b, down -> input?.mouseButton(b, down) },
+                    onScroll = { input?.scroll(it) },
+                    onClose = { virtualMouse = false; InputPrefs.setVirtualMouse(context, false) },
+                )
+            }
         }
 
         // Match the display's refresh rate to the stream (design §7.1).
@@ -206,28 +277,221 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
                 Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp).clip(RoundedCornerShape(50)).background(Color(0xCC8A5300)).padding(horizontal = 14.dp, vertical = 8.dp),
             ) { Text(stringResource(R.string.stream_wifi_24), color = Color.White, fontSize = 13.sp) }
         }
-        if (showMenu && stats.state == "streaming") {
-            val apply = { p: Wanted -> Native.streamChange(p.width, p.height, p.fps, p.bitrateKbps) }
-            StreamMenu(
-                device, scale, fpsCap, bitrate, wanted,
-                onScale = { scale = it; HostPrefs.setScale(context, host.id, it); apply(wanted(device, it, fpsCap, bitrate)) },
-                onFps = { fpsCap = it; HostPrefs.setFps(context, host.id, it); apply(wanted(device, scale, it, bitrate)) },
-                onBitrate = { bitrate = it; HostPrefs.setBitrate(context, host.id, it); apply(wanted(device, scale, fpsCap, it)) },
-                viewOnly = viewOnly || host.inputBlocked || stats.inputBlocked,
-                viewOnlyLocked = host.inputBlocked || stats.inputBlocked,
-                onViewOnly = { viewOnly = it; HostPrefs.setViewOnly(context, host.id, it); Native.streamViewOnly(it) },
-                modifier = Modifier.align(Alignment.TopEnd).padding(top = 52.dp, end = 8.dp),
+        if (mode == InputMode.TRACKPAD && stats.state == "streaming" && !railOpen) {
+            PointerButtons(
+                stripLeft = ballLeft,
+                onButton = { b, down -> input?.mouseButton(b, down) },
+                onScroll = { input?.scroll(it) },
             )
         }
-        Row(Modifier.align(Alignment.TopEnd).padding(8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            SmallButton(Icons.Outlined.Tune) { showMenu = !showMenu }
-            SmallButton(Icons.Outlined.QueryStats) { showStats = !showStats }
-            SmallButton(Icons.Outlined.Close, onExit)
+        if (stats.state == "streaming") {
+            val locked = host.inputBlocked || stats.inputBlocked
+            val close = { railOpen = false; panelOpen = false; page = PanelPage.MAIN }
+            if (barSide != BarSide.HIDDEN && !railOpen) {
+                FloatingBall(
+                    left = ballLeft,
+                    yFrac = ballY,
+                    onMoved = { l, y ->
+                        ballLeft = l; ballY = y
+                        InputPrefs.setBarSide(context, if (l) BarSide.LEFT else BarSide.RIGHT)
+                        InputPrefs.setBallY(context, y)
+                    },
+                    onClick = { railOpen = true; panelOpen = true },
+                )
+            }
+            val send = { vks: IntArray -> input?.combo(*vks); close() }
+            SideRail(
+                left = ballLeft,
+                open = railOpen,
+                onClose = close,
+                items = listOf(
+                    BarItem(stringResource(R.string.bar_controls), drawIcon = { ControlsIcon(Modifier.size(26.dp, 24.dp), it) }, active = panelOpen) {
+                        panelOpen = !panelOpen; page = PanelPage.MAIN
+                    },
+                    BarItem(stringResource(R.string.bar_desktop), Icons.Outlined.DesktopWindows) { send(intArrayOf(VK_LWIN, 0x44)) },
+                    BarItem(stringResource(R.string.bar_task_view), Icons.Outlined.Dashboard) { send(intArrayOf(VK_LWIN, 0x09)) },
+                ),
+                panel = if (!panelOpen) null else { {
+                    when (page) {
+                        PanelPage.MAIN -> {
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                PanelTile(Icons.AutoMirrored.Outlined.Logout, stringResource(R.string.bar_exit)) { onExit() }
+                                PanelTile(Icons.Outlined.Visibility, stringResource(R.string.host_view_only), active = viewOnly || locked, enabled = !locked) {
+                                    viewOnly = !viewOnly
+                                    HostPrefs.setViewOnly(context, host.id, viewOnly)
+                                    Native.streamViewOnly(viewOnly)
+                                }
+                            }
+                            if (locked) Text(stringResource(R.string.host_view_only_locked), color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp)
+                            PanelTitle(stringResource(R.string.bar_controls))
+                            PanelCard {
+                                Column(Modifier.padding(8.dp)) {
+                                    Segmented(
+                                        listOf(stringResource(R.string.bar_mode_touch) to null, stringResource(R.string.bar_mode_trackpad) to null),
+                                        mode.ordinal,
+                                    ) { mode = InputMode.entries[it]; InputPrefs.setMode(context, mode) }
+                                }
+                                if (mode == InputMode.TOUCH) {
+                                    PanelSwitchRow(stringResource(R.string.panel_virtual_mouse), stringResource(R.string.panel_virtual_mouse_hint), virtualMouse) {
+                                        virtualMouse = it; InputPrefs.setVirtualMouse(context, it)
+                                        if (it) close()
+                                    }
+                                } else {
+                                    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Text(stringResource(R.string.panel_pointer_speed), color = Color.White, fontSize = 15.sp)
+                                        androidx.compose.material3.Slider(
+                                            value = pointerSpeed,
+                                            onValueChange = { pointerSpeed = (it * 10).toInt() / 10f },
+                                            onValueChangeFinished = { InputPrefs.setTrackpadSpeed(context, pointerSpeed) },
+                                            valueRange = 0.5f..4f,
+                                            colors = androidx.compose.material3.SliderDefaults.colors(thumbColor = Accent, activeTrackColor = Accent),
+                                            modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
+                                        )
+                                        Text("%.1f×".format(pointerSpeed), color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp)
+                                    }
+                                    Text(stringResource(R.string.panel_pointer_hint), color = Color.White.copy(alpha = 0.5f), fontSize = 11.sp, lineHeight = 14.sp, modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 10.dp))
+                                }
+                            }
+                            PanelCard {
+                                PanelLinkRow(Icons.Outlined.DesktopWindows, stringResource(R.string.panel_display), "${wanted.height}p · ${wanted.fps}") { page = PanelPage.DISPLAY }
+                                PanelLinkRow(Icons.Outlined.Apps, stringResource(R.string.panel_more)) { page = PanelPage.MORE }
+                            }
+                            PanelCard {
+                                PanelLinkRow(Icons.Outlined.GridView, stringResource(R.string.panel_shortcuts)) { page = PanelPage.SHORTCUTS }
+                            }
+                        }
+                        PanelPage.DISPLAY -> {
+                            PanelHeader(stringResource(R.string.panel_display)) { page = PanelPage.MAIN }
+                            val apply = { p: Wanted -> Native.streamChange(p.width, p.height, p.fps, p.bitrateKbps) }
+                            PanelTitle(stringResource(R.string.display_fps))
+                            val rates = device.refreshRates.filter { it >= 30 }.distinct().sorted().takeLast(5)
+                            val fpsNow = if (fpsCap > 0) fpsCap else device.maxFps
+                            Segmented(rates.map { stringResource(R.string.display_fps_n, it) to null }, rates.indexOf(fpsNow)) { i ->
+                                val v = rates[i]
+                                fpsCap = if (v == device.maxFps) 0 else v
+                                HostPrefs.setFps(context, host.id, fpsCap)
+                                apply(wanted(device, scale, fpsCap, bitrate))
+                            }
+                            PanelTitle(stringResource(R.string.display_quality))
+                            Segmented(
+                                QUALITY.map { (res, v) -> stringResource(res) to "${(device.width * v / 100) and 1.inv()}×${(device.height * v / 100) and 1.inv()}" },
+                                QUALITY.indexOfFirst { it.second == scale },
+                            ) { i ->
+                                scale = QUALITY[i].second
+                                HostPrefs.setScale(context, host.id, scale)
+                                apply(wanted(device, scale, fpsCap, bitrate))
+                            }
+                            PanelTitle(stringResource(R.string.display_bitrate))
+                            val auto = StreamDevice.defaultBitrateKbps(wanted.width, wanted.height, wanted.fps) / 1000
+                            Segmented(
+                                BITRATE_TIERS.map { if (it == 0) stringResource(R.string.bitrate_auto) to "${auto}M" else "${it / 1000}M" to null },
+                                BITRATE_TIERS.indexOf(bitrate),
+                            ) { i ->
+                                bitrate = BITRATE_TIERS[i]
+                                HostPrefs.setBitrate(context, host.id, bitrate)
+                                apply(wanted(device, scale, fpsCap, bitrate))
+                            }
+                            Text(
+                                stringResource(R.string.display_now, "${wanted.width}×${wanted.height} · ${wanted.fps} fps · ${wanted.bitrateKbps / 1000} Mbps"),
+                                color = Color.White.copy(alpha = 0.5f), fontSize = 11.sp,
+                            )
+                        }
+                        PanelPage.MORE -> {
+                            PanelHeader(stringResource(R.string.panel_more)) { page = PanelPage.MAIN }
+                            PanelCard {
+                                PanelLinkRow(Icons.Outlined.NetworkCheck, stringResource(R.string.more_network), "%.0f ms".format(stats.hostLatencyMs + stats.decodeLatencyMs)) { page = PanelPage.NETWORK }
+                            }
+                            PanelCard {
+                                PanelLinkRow(Icons.Outlined.TouchApp, stringResource(R.string.more_guide)) { page = PanelPage.GUIDE }
+                            }
+                        }
+                        PanelPage.NETWORK -> {
+                            PanelHeader(stringResource(R.string.more_network)) { page = PanelPage.MORE }
+                            PanelCard {
+                                Column(Modifier.padding(vertical = 6.dp)) {
+                                    PanelInfoRow(stringResource(R.string.net_pc_latency), "%.1f ms".format(stats.hostLatencyMs))
+                                    PanelInfoRow(stringResource(R.string.net_decode), "%.1f ms".format(stats.decodeLatencyMs))
+                                    PanelInfoRow(stringResource(R.string.net_fps), if (stats.idle) stringResource(R.string.stream_stats_idle) else "%.0f / %.0f".format(stats.receivedFps, stats.renderedFps))
+                                    PanelInfoRow(stringResource(R.string.net_bitrate), "%.1f Mbps".format(stats.mbps))
+                                    PanelInfoRow(stringResource(R.string.net_resolution), "${stats.width}×${stats.height} · ${stats.fps} fps")
+                                    PanelInfoRow(stringResource(R.string.net_codec), "${stats.codec.uppercase()} · ${stats.bitrateKbps / 1000} Mbps")
+                                    PanelInfoRow(stringResource(R.string.net_lost), "${stats.lostFrames} / ${stats.skippedFrames}")
+                                    PanelInfoRow(stringResource(R.string.net_fec), "${stats.recoveredShards}")
+                                    PanelInfoRow(stringResource(R.string.net_link), wifi?.let { "Wi-Fi ${it.band} · ${it.linkMbps} Mbps · ${it.rssi} dBm" } ?: "USB / —")
+                                }
+                            }
+                            PanelCard {
+                                PanelSwitchRow(stringResource(R.string.net_pin), checked = showStats) { showStats = it }
+                            }
+                        }
+                        PanelPage.GUIDE -> {
+                            PanelHeader(stringResource(R.string.more_guide)) { page = PanelPage.MORE }
+                            listOf(R.string.guide_touch, R.string.guide_pointer, R.string.guide_virtual, R.string.guide_pen).forEach {
+                                PanelCard { Text(stringResource(it), color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp, lineHeight = 19.sp, modifier = Modifier.padding(14.dp)) }
+                            }
+                        }
+                        PanelPage.SHORTCUTS -> {
+                            PanelHeader(stringResource(R.string.panel_shortcuts)) { page = PanelPage.MAIN }
+                            SHORTCUTS.chunked(2).forEach { row ->
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    row.forEach { sc ->
+                                        Column(
+                                            Modifier.weight(1f).clip(RoundedCornerShape(14.dp)).background(Color.White.copy(alpha = 0.08f))
+                                                .clickable { send(sc.vks) }.padding(vertical = 12.dp, horizontal = 12.dp),
+                                        ) {
+                                            Text(stringResource(sc.label), color = Color.White, fontSize = 14.sp)
+                                            Text(sc.keys, color = Color.White.copy(alpha = 0.5f), fontSize = 11.sp)
+                                        }
+                                    }
+                                    if (row.size == 1) Spacer(Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    }
+                } },
+            )
         }
     }
 }
 
+/** Native.streamCursor() -> (visible, image or null when unusable). */
+private fun decodeCursor(b: ByteArray): Pair<Boolean, CursorImage?>? {
+    if (b.size < 17) return null
+    val buf = java.nio.ByteBuffer.wrap(b).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+    val visible = buf.get(0).toInt() != 0
+    val w = buf.getInt(1); val h = buf.getInt(5); val hx = buf.getInt(9); val hy = buf.getInt(13)
+    if (w <= 0 || h <= 0 || b.size != 17 + w * h * 4) return visible to null
+    val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+    // ARGB_8888 is RGBA in memory, premultiplied - what the PC sends.
+    bmp.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(b.copyOfRange(17, b.size)))
+    return visible to CursorImage(bmp.asImageBitmap(), hx, hy)
+}
+
+private enum class PanelPage { MAIN, DISPLAY, MORE, NETWORK, GUIDE, SHORTCUTS }
+
+/** Quality presets: receive resolution as a share of the tablet's. */
+private val QUALITY = listOf(R.string.quality_low_latency to 50, R.string.quality_balanced to 75, R.string.quality_high to 100)
+/** Bitrate tiers (kbps; 0 = auto). */
+private val BITRATE_TIERS = listOf(0, 20_000, 50_000, 100_000)
+
+private class Shortcut(val label: Int, val keys: String, vararg val vks: Int)
+
+private val SHORTCUTS = listOf(
+    Shortcut(R.string.sc_start, "Win", 0x5B),
+    Shortcut(R.string.sc_alt_tab, "Alt+Tab", 0x12, 0x09),
+    Shortcut(R.string.sc_close, "Alt+F4", 0x12, 0x73),
+    Shortcut(R.string.sc_explorer, "Win+E", 0x5B, 0x45),
+    Shortcut(R.string.sc_screenshot, "Win+Shift+S", 0x5B, 0x10, 0x53),
+    Shortcut(R.string.sc_task_manager, "Ctrl+Shift+Esc", 0x11, 0x10, 0x1B),
+    Shortcut(R.string.sc_settings, "Win+I", 0x5B, 0x49),
+    Shortcut(R.string.sc_run, "Win+R", 0x5B, 0x52),
+    Shortcut(R.string.sc_notifications, "Win+N", 0x5B, 0x4E),
+    Shortcut(R.string.sc_emoji, "Win+.", 0x5B, 0xBE),
+)
+
 /** What the tablet asks for: receive cap, frame rate, bitrate. */
+private const val VK_LWIN = 0x5B
+
 private data class Wanted(val width: Int, val height: Int, val fps: Int, val bitrateKbps: Int)
 
 private fun wanted(d: StreamDevice, scale: Int, fpsCap: Int, bitrate: Int): Wanted {
@@ -235,74 +499,6 @@ private fun wanted(d: StreamDevice, scale: Int, fpsCap: Int, bitrate: Int): Want
     val h = (d.height * scale / 100) and 1.inv()
     val fps = if (fpsCap > 0) fpsCap else d.maxFps
     return Wanted(w, h, fps, if (bitrate > 0) bitrate else StreamDevice.defaultBitrateKbps(w, h, fps))
-}
-
-private val SCALES = listOf(100, 75, 50)
-private val BITRATES = listOf(0, 20_000, 40_000, 60_000, 80_000, 100_000, 150_000, 200_000, 300_000, 500_000)
-
-/** Resolution / frame rate / bitrate, applied without reconnecting (protocol §5.4). */
-@Composable
-private fun StreamMenu(
-    d: StreamDevice, scale: Int, fpsCap: Int, bitrate: Int, now: Wanted,
-    onScale: (Int) -> Unit, onFps: (Int) -> Unit, onBitrate: (Int) -> Unit,
-    viewOnly: Boolean, viewOnlyLocked: Boolean, onViewOnly: (Boolean) -> Unit, modifier: Modifier,
-) {
-    Column(
-        modifier.widthIn(max = 420.dp).clip(RoundedCornerShape(16.dp)).background(Color(0xE6202020)).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        MenuRow(stringResource(R.string.stream_menu_resolution)) {
-            SCALES.forEach { v ->
-                val label = if (v == 100) stringResource(R.string.stream_menu_native) else "$v%"
-                Chip("$label · ${(d.width * v / 100) and 1.inv()}×${(d.height * v / 100) and 1.inv()}", v == scale) { onScale(v) }
-            }
-        }
-        MenuRow(stringResource(R.string.stream_menu_fps)) {
-            d.refreshRates.filter { it >= 30 }.forEach { v -> Chip("$v", (if (fpsCap > 0) fpsCap else d.maxFps) == v) { onFps(if (v == d.maxFps) 0 else v) } }
-        }
-        MenuRow(stringResource(R.string.stream_menu_bitrate)) {
-            BITRATES.forEach { v ->
-                val label = if (v == 0) stringResource(R.string.stream_menu_auto, now.bitrateKbps.takeIf { bitrate == 0 }?.let { it / 1000 } ?: StreamDevice.defaultBitrateKbps(now.width, now.height, now.fps) / 1000) else "${v / 1000}"
-                Chip(label, v == bitrate) { onBitrate(v) }
-            }
-        }
-        // Above ~100 Mbps big frames start overflowing typical Wi-Fi routers (2026-12-03 tests).
-        if (now.bitrateKbps > RECOMMENDED_MAX_KBPS) {
-            Text(stringResource(R.string.stream_menu_bitrate_high), color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp)
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(stringResource(R.string.host_view_only), color = Color.White, fontSize = 14.sp)
-                if (viewOnlyLocked) Text(stringResource(R.string.host_view_only_locked), color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp)
-            }
-            androidx.compose.material3.Switch(checked = viewOnly, enabled = !viewOnlyLocked, onCheckedChange = onViewOnly)
-        }
-    }
-}
-
-private const val RECOMMENDED_MAX_KBPS = 100_000
-
-@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
-@Composable
-private fun MenuRow(title: String, content: @Composable () -> Unit) {
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(title, color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp)
-        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) { content() }
-    }
-}
-
-@Composable
-private fun Chip(label: String, selected: Boolean, onClick: () -> Unit) {
-    androidx.compose.material3.FilterChip(
-        selected = selected,
-        onClick = onClick,
-        label = { Text(label, fontSize = 13.sp) },
-        colors = androidx.compose.material3.FilterChipDefaults.filterChipColors(
-            labelColor = Color.White,
-            selectedContainerColor = androidx.compose.material3.MaterialTheme.colorScheme.primary,
-            selectedLabelColor = androidx.compose.material3.MaterialTheme.colorScheme.onPrimary,
-        ),
-    )
 }
 
 @Composable

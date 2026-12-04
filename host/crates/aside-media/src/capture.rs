@@ -110,6 +110,11 @@ impl Capture {
         Ok(Self { session, pool, width: w, height: h, dropped })
     }
 
+    /// Draw the mouse cursor into captured frames (off while the tablet draws its own).
+    pub fn set_cursor(&self, on: bool) {
+        let _ = self.session.SetIsCursorCaptureEnabled(on);
+    }
+
     pub fn stop(&self) {
         let _ = self.session.Close();
         let _ = self.pool.Close();

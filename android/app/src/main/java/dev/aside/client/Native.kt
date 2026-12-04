@@ -71,6 +71,12 @@ object Native {
     /** Change stream parameters mid-session; 0 = unchanged. */
     external fun streamChange(width: Int, height: Int, fps: Int, bitrateKbps: Int)
     external fun streamViewOnly(on: Boolean)
+    /** Trackpad / mouse modes: leave the PC's cursor out of the picture (the tablet draws its own). */
+    external fun streamHideCursor(on: Boolean)
+    /** Bumped whenever the PC's cursor changes. */
+    external fun streamCursorSerial(): Int
+    /** [visible u8][width, height, hotX, hotY as i32 LE][premultiplied RGBA]; empty if none yet. */
+    external fun streamCursor(): ByteArray
     /** JSON stream::StreamStats ("{}" when not streaming). */
     external fun streamStats(): String
 

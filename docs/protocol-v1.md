@@ -179,3 +179,4 @@ aside://pair?v=1&id=<主机ID>&n=<电脑名>&a=<IP,IP>&p=<端口>&fp=<主机证�
 - Windows 里改了虚拟显示器的分辨率或刷新率：会话进程通知 daemon 后退出，daemon 按同样方式启动下一个 `epoch`。
 - 会话进程崩溃时，主机发 `ended`（原因以 `error` 开头），平板自动重新 `start`。
 - **输入相关**（仅观看、触控板速度、笔光标）：立即生效。平板改"仅观看"发 `{ "t": "options", "viewOnly": true }`；电脑端改设置由 daemon 推给会话进程（会话进程 stdin 的 `{"cmd":"input",…}`）。电脑端开"禁用输入"时主机发 `{ "t": "options", "inputBlocked": true }`，平板锁定"仅观看"。输入事件本身在 M3.4 定义。
+- **平板自绘光标**（M3.5 鼠标指针模式、虚拟鼠标）：平板发 `{ "t": "options", "hideCursor": true }`，主机采集时不再画光标（WGC `IsCursorCaptureEnabled = false`），重连后平板自动再发。此期间主机在光标变化时（形状、显示/隐藏）发 `{ "t": "cursor", "visible": true, "width": 32, "height": 32, "hotX": 0, "hotY": 0, "rgba": "<base64>" }`：`rgba` 是预乘 alpha 的 RGBA（电脑像素），只有显示状态变化时省略、沿用上一张。平板按"画面像素 / 电脑像素"缩放绘制。反色光标（如 I 形）画成黑色加白边。

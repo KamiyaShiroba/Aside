@@ -60,6 +60,10 @@ pub struct InputOptions {
     /// Input from the device is blocked on the PC; overrides the device's choice.
     #[serde(default)]
     pub block_input: bool,
+    /// The tablet draws the cursor itself (trackpad / virtual mouse mode): leave it out of the
+    /// picture so it isn't shown twice.
+    #[serde(default)]
+    pub hide_cursor: bool,
     pub trackpad_speed: f32,
     pub pen_cursor: crate::settings::PenCursorSetting,
 }
@@ -83,7 +87,7 @@ pub enum SessionCmd {
 
 impl Default for InputOptions {
     fn default() -> Self {
-        Self { view_only: false, block_input: false, trackpad_speed: 1.0, pen_cursor: Default::default() }
+        Self { view_only: false, block_input: false, hide_cursor: false, trackpad_speed: 1.0, pen_cursor: Default::default() }
     }
 }
 
@@ -96,6 +100,8 @@ pub enum SessionEvent {
     AsideStarted(crate::v1::msg::StreamInfo),
     /// Aside session parameters changed (forwarded as `streamChanged`).
     AsideStreamChanged(crate::v1::msg::StreamInfo),
+    /// The PC's cursor changed (only while the tablet draws the cursor itself).
+    Cursor(crate::v1::msg::CursorShape),
     /// The session needs a fresh process (e.g. the virtual display changed mode); it exits
     /// after sending this and the daemon starts the next epoch.
     AsideRestart { reason: String },

@@ -279,6 +279,10 @@ pub async fn run(
     let mode = monitor.as_deref().and_then(gpu::display_mode);
     let slots: Slots = Arc::default();
     let mut video = Some(start_video(&req, monitor.as_deref(), &sock, &dest, &slots, Packetizer::new(cipher.clone(), start.epoch), &start.key, port, input_port)?);
+    video.as_ref().unwrap().pipeline.set_cursor(!start.input.hide_cursor);
+    // While the tablet draws the cursor, tell it what the PC's looks like.
+    let (cursor_tx, mut cursor_rx) = mpsc::unbounded_channel();
+    let cursor = crate::cursor::CursorWatch::start(start.input.hide_cursor, cursor_tx);
     // Touch / pen / keyboard from the tablet -> Windows input on the virtual display.
     let input = crate::input::InputThread::start(start.input.clone());
     let _ = input.tx.send(crate::input::Msg::Geometry(video.as_ref().unwrap().pipeline.geometry));
@@ -304,7 +308,10 @@ pub async fn run(
             }
             // Stream changes start a new session process (see the daemon); nothing to do here.
             Some(_) = changes.recv() => {}
+            Some(c) = cursor_rx.recv() => emit(SessionEvent::Cursor(c)),
             Some(o) = input_updates.recv() => {
+                if let Some(v) = &video { v.pipeline.set_cursor(!o.hide_cursor); }
+                cursor.set_active(o.hide_cursor);
                 let _ = input.tx.send(crate::input::Msg::Options(o));
             }
             r = input_sock.recv_from(&mut ibuf) => {

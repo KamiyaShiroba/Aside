@@ -61,13 +61,35 @@ pub enum Msg {
         view_only: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input_blocked: Option<bool>,
+        /// Client -> host: the tablet draws the cursor itself; keep it out of the picture.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hide_cursor: Option<bool>,
     },
+    /// Host -> client: the PC's cursor changed (shape, or shown / hidden). Sent while the
+    /// tablet draws the cursor itself (`hideCursor`), so it can draw the PC's own.
+    Cursor(CursorShape),
     /// Client -> host: end the session.
     Stop,
     /// Host -> client: the session ended (the connection closes afterwards).
     Ended { reason: String },
     /// Either side; the sender closes the connection afterwards.
     Error { code: ErrorCode, message: String },
+}
+
+/// The PC's cursor image (protocol §5.4 `cursor`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CursorShape {
+    /// False while Windows hides the cursor (e.g. typing, games).
+    pub visible: bool,
+    /// Image size in PC pixels; hotspot inside it.
+    pub width: u32,
+    pub height: u32,
+    pub hot_x: u32,
+    pub hot_y: u32,
+    /// Premultiplied RGBA, row by row, base64. Empty: same image as before.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rgba: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
