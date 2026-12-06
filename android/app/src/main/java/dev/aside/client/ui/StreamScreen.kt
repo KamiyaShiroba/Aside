@@ -87,6 +87,8 @@ import dev.aside.client.WifiLink
 import dev.aside.client.parseStreamStats
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import kotlinx.coroutines.withContext
 
 /** Full-screen stream of one PC. Back (or ×) ends the session. */
@@ -126,10 +128,11 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
         if (stats.state == "streaming" && link != appliedLink) {
             val before = wanted(device, scale, fpsCap, if (appliedLink.first) usbBitrate else wifiBitrate, streamPortrait, appliedLink.second).bitrateKbps
             appliedLink = link
-            if (wanted.bitrateKbps != before) Native.streamChange(wanted.width, wanted.height, wanted.fps, wanted.bitrateKbps)
+            if (wanted.bitrateKbps != before) Native.streamChange(0, 0, 0, wanted.bitrateKbps)
         }
     }
     var tenBit by remember { mutableStateOf(device.main10 && HostPrefs.tenBit(context, host.id)) }
+    var adaptive by remember { mutableStateOf(HostPrefs.adaptive(context, host.id)) }
     // Bumped by "Try again": recreates the SurfaceView, which restarts the stream.
     var attempt by remember { mutableIntStateOf(0) }
     // Side bar, input mode and the tablet-drawn cursor (design §9.7).
@@ -319,6 +322,7 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
                                     host.inputBlocked || HostPrefs.viewOnly(ctx, host.id),
                                     device.main10 && HostPrefs.tenBit(ctx, host.id),
                                 )
+                                Native.streamAdaptive(HostPrefs.adaptive(ctx, host.id))
                             }
                             override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {}
                             override fun surfaceDestroyed(h: SurfaceHolder) = Native.streamStop()
@@ -397,6 +401,10 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
             else -> Connecting(host.name, stats.state == "waiting")
         }
 
+        if (stats.state == "streaming" && !stats.reconnecting) {
+            AdaptBanner(stats, Modifier.align(Alignment.TopCenter).padding(top = if (stats.stalled) 60.dp else 16.dp))
+            QualityIndicator(stats, Modifier.align(Alignment.TopEnd).padding(12.dp))
+        }
         if (showStats && stats.state == "streaming") {
             StatsPanel(stats, wifi, Modifier.align(Alignment.TopStart).padding(12.dp))
         }
@@ -530,12 +538,87 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
                                 HostPrefs.setScale(context, host.id, scale)
                                 apply(wanted(device, scale, fpsCap, bitrate, streamPortrait, autoCap))
                             }
+                            // Bitrate for the link in use (Wi-Fi and USB tethering keep their own).
+                            val setBitrate = { v: Int ->
+                                if (onUsb) usbBitrate = v else wifiBitrate = v
+                                HostPrefs.setBitrate(context, host.id, onUsb, v)
+                                // Bitrate only: the PC's running encoder takes it (no new session).
+                                Native.streamChange(0, 0, 0, wanted(device, scale, fpsCap, v, streamPortrait, autoCap).bitrateKbps)
+                            }
+                            val autoKbps = wanted(device, scale, fpsCap, 0, streamPortrait, autoCap).bitrateKbps
+                            val presets = if (onUsb) USB_PRESETS else WIFI_PRESETS
+                            PanelTitle(stringResource(R.string.bitrate_title, stringResource(if (onUsb) R.string.bitrate_usb else R.string.bitrate_wifi)))
+                            // Preset or custom, one at a time (like UU's "预设画质 | 自定义码率").
+                            // Each side remembers its last value, so switching back restores it.
+                            var custom by remember(onUsb) { mutableStateOf(HostPrefs.bitrateCustom(context, host.id, onUsb)) }
+                            Column(
+                                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Color.White.copy(alpha = 0.06f)).padding(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Segmented(
+                                    listOf(stringResource(R.string.bitrate_tab_preset) to null, stringResource(R.string.bitrate_tab_custom) to null),
+                                    if (custom) 1 else 0,
+                                ) { i ->
+                                    val c = i == 1
+                                    if (c != custom) {
+                                        custom = c
+                                        HostPrefs.setBitrateCustom(context, host.id, onUsb, c)
+                                        setBitrate(
+                                            if (c) HostPrefs.customKbps(context, host.id, onUsb).takeIf { it > 0 } ?: ((autoKbps / 5000 * 5000).coerceIn(BITRATE_MIN, BITRATE_MAX))
+                                            else HostPrefs.presetKbps(context, host.id, onUsb),
+                                        )
+                                    }
+                                }
+                                if (!custom) {
+                                    Segmented(
+                                        listOf(stringResource(R.string.bitrate_auto) to "${autoKbps / 1000} Mbps") +
+                                            presets.zip(listOf(R.string.bitrate_low, R.string.bitrate_mid, R.string.bitrate_high)).map { (v, res) -> stringResource(res) to "${v / 1000} Mbps" },
+                                        if (bitrate == 0) 0 else presets.indexOf(bitrate).let { if (it >= 0) it + 1 else -1 },
+                                    ) { i ->
+                                        val v = if (i == 0) 0 else presets[i - 1]
+                                        HostPrefs.setPresetKbps(context, host.id, onUsb, v)
+                                        setBitrate(v)
+                                    }
+                                } else {
+                                    var mbps by remember(bitrate) { mutableFloatStateOf((if (bitrate == 0) autoKbps else bitrate) / 1000f) }
+                                    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        androidx.compose.material3.Slider(
+                                            value = mbps,
+                                            onValueChange = { mbps = (it / 5).roundToInt() * 5f },
+                                            onValueChangeFinished = {
+                                                val v = mbps.toInt() * 1000
+                                                HostPrefs.setCustomKbps(context, host.id, onUsb, v)
+                                                setBitrate(v)
+                                            },
+                                            valueRange = BITRATE_MIN / 1000f..BITRATE_MAX / 1000f,
+                                            colors = androidx.compose.material3.SliderDefaults.colors(thumbColor = Accent, activeTrackColor = Accent),
+                                            modifier = Modifier.weight(1f).padding(end = 10.dp),
+                                        )
+                                        Text("${mbps.toInt()} Mbps", color = Color.White, fontSize = 13.sp, modifier = Modifier.widthIn(min = 72.dp))
+                                    }
+                                }
+                            }
+                            if (!onUsb && bitrate > USB2_COMFORT_KBPS) {
+                                Text(stringResource(R.string.stream_menu_bitrate_high), color = Color.White.copy(alpha = 0.5f), fontSize = 11.sp)
+                            }
+                            // Adaptation (M4.3): lowers the bitrate when the network gets worse.
                             PanelCard {
-                                PanelLinkRow(
-                                    null,
-                                    stringResource(R.string.display_bitrate),
-                                    if (bitrate == 0) stringResource(R.string.bitrate_auto_value, wanted.bitrateKbps / 1000) else "${bitrate / 1000} Mbps",
-                                ) { page = PanelPage.BITRATE }
+                                PanelSwitchRow(
+                                    stringResource(R.string.bitrate_adaptive),
+                                    stringResource(if (adaptive) R.string.bitrate_adaptive_on else R.string.bitrate_adaptive_off),
+                                    adaptive,
+                                ) {
+                                    adaptive = it
+                                    HostPrefs.setAdaptive(context, host.id, it)
+                                    Native.streamAdaptive(it)
+                                }
+                                if (adaptive && stats.targetKbps > 0 && stats.bitrateKbps < stats.targetKbps) {
+                                    Text(
+                                        stringResource(R.string.bitrate_reduced, stats.bitrateKbps / 1000),
+                                        color = Color.White.copy(alpha = 0.5f), fontSize = 11.sp,
+                                        modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
+                                    )
+                                }
                             }
                             if (device.main10) {
                                 PanelCard {
@@ -551,44 +634,6 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
                                 stringResource(R.string.display_now, "${wanted.width}×${wanted.height} · ${wanted.fps} fps · ${wanted.bitrateKbps / 1000} Mbps"),
                                 color = Color.White.copy(alpha = 0.5f), fontSize = 11.sp,
                             )
-                        }
-                        PanelPage.BITRATE -> {
-                            PanelHeader(stringResource(R.string.display_bitrate)) { page = PanelPage.DISPLAY }
-                            val auto = StreamDevice.defaultBitrateKbps(wanted.width, wanted.height, wanted.fps)
-                            for (usb in listOf(false, true)) {
-                                val value = if (usb) usbBitrate else wifiBitrate
-                                val set = { v: Int ->
-                                    if (usb) usbBitrate = v else wifiBitrate = v
-                                    HostPrefs.setBitrate(context, host.id, usb, v)
-                                    if (usb == onUsb) wanted(device, scale, fpsCap, v, streamPortrait, autoCap).let { Native.streamChange(it.width, it.height, it.fps, it.bitrateKbps) }
-                                }
-                                val title = stringResource(if (usb) R.string.bitrate_usb else R.string.bitrate_wifi)
-                                val sectionAuto = if (usb && usb2) minOf(auto, USB2_COMFORT_KBPS) else auto
-                                PanelTitle(if (usb == onUsb) stringResource(R.string.bitrate_current, title) else title)
-                                PanelCard {
-                                    PanelSwitchRow(stringResource(R.string.bitrate_auto), stringResource(R.string.bitrate_auto_value, sectionAuto / 1000), value == 0) { on ->
-                                        // Off: start the slider from what auto gives now.
-                                        set(if (on) 0 else (sectionAuto / 5000 * 5000).coerceIn(BITRATE_MIN, BITRATE_MAX))
-                                    }
-                                    if (value > 0) {
-                                        var mbps by remember(value) { mutableFloatStateOf(value / 1000f) }
-                                        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                                            androidx.compose.material3.Slider(
-                                                value = mbps,
-                                                onValueChange = { mbps = (it / 5).roundToInt() * 5f },
-                                                onValueChangeFinished = { set(mbps.toInt() * 1000) },
-                                                valueRange = BITRATE_MIN / 1000f..BITRATE_MAX / 1000f,
-                                                colors = androidx.compose.material3.SliderDefaults.colors(thumbColor = Accent, activeTrackColor = Accent),
-                                                modifier = Modifier.weight(1f).padding(end = 10.dp),
-                                            )
-                                            Text("${mbps.toInt()} Mbps", color = Color.White, fontSize = 13.sp, modifier = Modifier.widthIn(min = 72.dp))
-                                        }
-                                        if (value > USB2_COMFORT_KBPS && (!usb || usb2)) {
-                                            Text(stringResource(if (usb) R.string.bitrate_usb2_high else R.string.stream_menu_bitrate_high), color = Color.White.copy(alpha = 0.5f), fontSize = 11.sp, modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 10.dp))
-                                        }
-                                    }
-                                }
-                            }
                         }
                         PanelPage.MORE -> {
                             PanelHeader(stringResource(R.string.panel_more)) { page = PanelPage.MAIN }
@@ -607,6 +652,7 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
                                     PanelInfoRow(stringResource(R.string.net_decode), "%.1f ms".format(stats.decodeLatencyMs))
                                     PanelInfoRow(stringResource(R.string.net_fps), if (stats.idle) stringResource(R.string.stream_stats_idle) else "%.0f / %.0f".format(stats.receivedFps, stats.renderedFps))
                                     PanelInfoRow(stringResource(R.string.net_bitrate), "%.1f Mbps".format(stats.mbps))
+                                    PanelInfoRow(stringResource(R.string.net_rtt), if (stats.rttMs > 0) "%.0f ms".format(stats.rttMs) else "—")
                                     PanelInfoRow(stringResource(R.string.net_resolution), "${stats.width}×${stats.height} · ${stats.fps} fps")
                                     PanelInfoRow(stringResource(R.string.net_codec), "${stats.codec.uppercase()} · ${stats.bitDepth}-bit · BT.709 · ${stats.bitrateKbps / 1000} Mbps")
                                     PanelInfoRow(stringResource(R.string.net_lost), "${stats.lostFrames} / ${stats.skippedFrames}")
@@ -682,7 +728,7 @@ private fun decodeCursor(b: ByteArray): Pair<Boolean, CursorImage?>? {
     return visible to CursorImage(bmp.asImageBitmap(), hx, hy)
 }
 
-private enum class PanelPage { MAIN, DISPLAY, BITRATE, MORE, NETWORK, GUIDE, SHORTCUTS }
+private enum class PanelPage { MAIN, DISPLAY, MORE, NETWORK, GUIDE, SHORTCUTS }
 
 /** Quality presets: receive resolution as a share of the tablet's. */
 private val QUALITY = listOf(R.string.quality_low_latency to 50, R.string.quality_balanced to 75, R.string.quality_high to 100)
@@ -691,6 +737,9 @@ private const val BITRATE_MIN = 10_000
 private const val BITRATE_MAX = 300_000
 /** Above this, Wi-Fi and USB 2.0 tethering start to stutter when the picture changes a lot. */
 private const val USB2_COMFORT_KBPS = 100_000
+/** Bitrate presets per link (low / medium / high), kbps. */
+private val WIFI_PRESETS = listOf(30_000, 60_000, 100_000)
+private val USB_PRESETS = listOf(50_000, 100_000, 150_000)
 
 private class Shortcut(val label: Int, val keys: String, vararg val vks: Int)
 
@@ -769,6 +818,73 @@ private fun Ended(stats: StreamStats, onRetry: () -> Unit, onExit: () -> Unit) {
 }
 
 /** Detailed statistics (design §9.8). */
+/** "Bitrate lowered" for 4 s after each step down (design §7.4). */
+@Composable
+private fun AdaptBanner(stats: StreamStats, modifier: Modifier) {
+    var shownFor by remember { mutableIntStateOf(stats.adaptSerial) }
+    var visible by remember { mutableStateOf(false) }
+    LaunchedEffect(stats.adaptSerial) {
+        if (stats.adaptSerial != shownFor) {
+            shownFor = stats.adaptSerial
+            visible = true
+            delay(4000)
+            visible = false
+        }
+    }
+    if (!visible) return
+    val mbps = stats.bitrateKbps / 1000
+    Row(
+        modifier.clip(RoundedCornerShape(50)).background(Color.Black.copy(alpha = 0.6f)).padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            stringResource(if (stats.adaptReason == "delay") R.string.adapt_delay else R.string.adapt_loss, mbps),
+            color = Color.White, fontSize = 13.sp,
+        )
+    }
+}
+
+/**
+ * Connection indicator (design §9.8): hidden while good; 2 orange bars while the bitrate is
+ * lowered; 1 red bar right after loss or queueing; 3 green bars for 1 s when it recovers.
+ */
+@Composable
+private fun QualityIndicator(stats: StreamStats, modifier: Modifier) {
+    var recovered by remember { mutableStateOf(false) }
+    var last by remember { mutableStateOf(stats.quality) }
+    LaunchedEffect(stats.quality) {
+        if (stats.quality == "good" && last != "good") {
+            recovered = true
+            last = stats.quality
+            delay(1000)
+            recovered = false
+        } else {
+            last = stats.quality
+        }
+    }
+    val (bars, color, label) = when {
+        stats.quality == "poor" -> Triple(1, Color(0xFFFF453A), R.string.quality_poor)
+        stats.quality == "reduced" -> Triple(2, Color(0xFFFF9F0A), R.string.quality_reduced)
+        recovered -> Triple(3, Color(0xFF30D158), R.string.quality_good)
+        else -> return
+    }
+    val desc = stringResource(label)
+    Row(
+        modifier.clip(RoundedCornerShape(10.dp)).background(Color.Black.copy(alpha = 0.5f)).padding(horizontal = 8.dp, vertical = 6.dp)
+            .semantics { contentDescription = desc },
+        verticalAlignment = Alignment.Bottom,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Text(if (stats.usb) "USB" else "Wi-Fi", color = Color.White.copy(alpha = 0.8f), fontSize = 10.sp, modifier = Modifier.padding(end = 3.dp))
+        for (i in 1..3) {
+            Box(
+                Modifier.size(width = 4.dp, height = (4 + i * 3).dp).clip(RoundedCornerShape(1.dp))
+                    .background(if (i <= bars) color else Color.White.copy(alpha = 0.25f)),
+            )
+        }
+    }
+}
+
 @Composable
 private fun StatsPanel(s: StreamStats, wifi: WifiLink?, modifier: Modifier) {
     val lines = buildList {

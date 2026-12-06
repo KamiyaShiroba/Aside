@@ -103,6 +103,8 @@ pub struct VideoPipeline {
     recover: Arc<std::sync::atomic::AtomicU32>,
     /// Capture the mouse cursor into the picture.
     cursor: Arc<AtomicBool>,
+    /// Bitrate the encoder should run at, kbps (changed while running, M4.3).
+    bitrate: Arc<std::sync::atomic::AtomicU32>,
     thread: Option<JoinHandle<()>>,
     pub description: String,
     pub geometry: Geometry,
@@ -125,17 +127,18 @@ impl VideoPipeline {
         let recover = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(String, Geometry, bool)>>();
         let cursor = Arc::new(AtomicBool::new(true));
-        let (s, i, rc, cur) = (stop.clone(), idr.clone(), recover.clone(), cursor.clone());
+        let bitrate = Arc::new(std::sync::atomic::AtomicU32::new(params.bitrate_kbps));
+        let (s, i, rc, cur, br) = (stop.clone(), idr.clone(), recover.clone(), cursor.clone(), bitrate.clone());
         let thread = std::thread::Builder::new()
             .name("aside-video".into())
             .spawn(move || {
-                if let Err(e) = run(params, sink, s, i, rc, cur, &ready_tx) {
+                if let Err(e) = run(params, sink, s, i, rc, cur, br, &ready_tx) {
                     tracing::error!("video pipeline stopped: {e:#}");
                     let _ = ready_tx.send(Err(e));
                 }
             })?;
         let (description, geometry, ltr) = ready_rx.recv().map_err(|_| anyhow!("video thread exited during start-up"))??;
-        Ok(Self { stop, idr, recover, cursor, thread: Some(thread), description, geometry, ltr })
+        Ok(Self { stop, idr, recover, cursor, bitrate, thread: Some(thread), description, geometry, ltr })
     }
 
     /// Show or hide the mouse cursor in the picture (hidden while the tablet draws its own).
@@ -146,6 +149,11 @@ impl VideoPipeline {
     /// Encode the next frame from long-term reference `slot` (see `EncodedFrame::recovery`).
     pub fn request_recovery(&self, slot: u8) {
         self.recover.store(slot as u32 + 1, Ordering::Release);
+    }
+
+    /// New bitrate for the running encoder (applied before the next frame).
+    pub fn set_bitrate(&self, kbps: u32) {
+        self.bitrate.store(kbps, Ordering::Release);
     }
 
     pub fn request_idr(&self) {
@@ -169,6 +177,7 @@ fn run(
     idr: Arc<AtomicBool>,
     recover: Arc<std::sync::atomic::AtomicU32>,
     cursor: Arc<AtomicBool>,
+    bitrate: Arc<std::sync::atomic::AtomicU32>,
     ready: &mpsc::Sender<Result<(String, Geometry, bool)>>,
 ) -> Result<()> {
     unsafe {
@@ -241,7 +250,14 @@ fn run(
     let mut recent: std::collections::VecDeque<Instant> = std::collections::VecDeque::new();
 
     let mut cursor_on = true;
+    let mut kbps_now = p.bitrate_kbps;
     while !stop.load(Ordering::Acquire) {
+        let kbps = bitrate.load(Ordering::Acquire);
+        if kbps != kbps_now {
+            let ok = enc.set_bitrate(kbps * 1000);
+            tracing::info!("encoder bitrate {kbps_now} -> {kbps} kbps{}", if ok { "" } else { " (not accepted)" });
+            kbps_now = kbps;
+        }
         let want_cursor = cursor.load(Ordering::Acquire);
         if want_cursor != cursor_on {
             cap.set_cursor(want_cursor);

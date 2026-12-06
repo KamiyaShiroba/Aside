@@ -215,7 +215,21 @@
     <string name="net_usb_held_back">平板支持 USB 3，当前以 USB 2.0 运行。换用 USB 3 数据线或电脑上的其他 USB 口可提速。</string>
     <string name="bitrate_wifi">Wi-Fi</string>
     <string name="bitrate_usb">USB 网络共享</string>
-    <string name="bitrate_current">%1$s · 当前连接</string>
-    <string name="bitrate_auto_value">自动 · %1$d Mbps</string>
-    <string name="bitrate_usb2_high">USB 2.0 连接下，超过 100 Mbps 可能卡顿。</string>
+    <string name="bitrate_title">码率 · %1$s</string>
+    <string name="bitrate_tab_preset">预设码率</string>
+    <string name="bitrate_tab_custom">自定义码率</string>
+    <string name="bitrate_low">低</string>
+    <string name="bitrate_mid">中</string>
+    <string name="bitrate_high">高</string>
+    <!-- M4.3 码率自适应 -->
+    <string name="bitrate_adaptive">自动调整码率</string>
+    <string name="bitrate_adaptive_on">网络变差时降低码率，好转后调回设定值。</string>
+    <string name="bitrate_adaptive_off">码率固定为设定值。网络变差时画面可能卡顿。</string>
+    <string name="bitrate_reduced">当前 %1$d Mbps，网络好转后调回。</string>
+    <string name="adapt_loss">网络丢包增多，码率降到 %1$d Mbps</string>
+    <string name="adapt_delay">网络延迟升高，码率降到 %1$d Mbps</string>
+    <string name="net_rtt">往返延迟</string>
+    <string name="quality_good">连接良好</string>
+    <string name="quality_reduced">码率已降低</string>
+    <string name="quality_poor">连接不佳</string>
 </resources>

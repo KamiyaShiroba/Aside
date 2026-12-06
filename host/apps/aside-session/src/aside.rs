@@ -55,6 +55,8 @@ struct Video {
     pipeline: VideoPipeline,
     sender: JoinHandle<Packetizer>,
     info: StreamInfo,
+    /// Current bitrate (the sender paces for it).
+    kbps: Arc<std::sync::atomic::AtomicU32>,
 }
 
 /// Encoding parameters for a request: the virtual display scaled (aspect kept) into the
@@ -139,7 +141,9 @@ fn start_video(
     // still sends a 90 KB frame in 2.4 ms, well inside a 144 Hz frame.
     // High bitrates need a faster pace than that: 1.5x the stream rate (room for FEC), up to
     // 1 Gbit/s. Not more: 2.5x (500 Mbit/s bursts at 200 Mbit/s) brought the burst loss back.
-    let pace = std::env::var("ASIDE_PACE_MBPS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| pace_for(params.bitrate_kbps));
+    let fixed_pace: Option<f64> = std::env::var("ASIDE_PACE_MBPS").ok().and_then(|v| v.parse().ok());
+    let kbps = Arc::new(std::sync::atomic::AtomicU32::new(params.bitrate_kbps));
+    let sender_kbps = kbps.clone();
     let sender = std::thread::Builder::new().name("aside-video-send".into()).spawn(move || {
         let s = socket2::SockRef::from(&*sock);
         let (mut frames, mut bytes, mut last_log) = (0u64, 0u64, Instant::now());
@@ -187,6 +191,8 @@ fn start_video(
                     // encoder overshot the bitrate for a while): send at full speed until we're
                     // on time again. Pacing only helps while there is no backlog; a growing
                     // queue here once added 600 ms of latency.
+                    // The bitrate may change while running (M4.3): pace for the current one.
+                    let pace = fixed_pace.unwrap_or_else(|| pace_for(sender_kbps.load(std::sync::atomic::Ordering::Relaxed)));
                     let waited_ms = (gpu::now_100ns() - f.encoded_at) as f64 / 10_000.0;
                     let behind = waited_ms > frame_ms;
                     if behind && last_behind_log.elapsed() >= Duration::from_secs(5) {
@@ -223,7 +229,7 @@ fn start_video(
             }
         }
     })?;
-    Ok(Video { pipeline, sender, info })
+    Ok(Video { pipeline, sender, info, kbps })
 }
 
 /// An input datagram: drop duplicates (critical batches arrive twice), split the batch of
@@ -317,6 +323,8 @@ pub async fn run(
     let mut last_feedback: Option<Instant> = None;
     let mut buf = vec![0u8; 2048];
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    // Nonce counter for pongs (one key per process).
+    let mut pong_seq = 0u32;
 
     loop {
         tokio::select! {
@@ -326,8 +334,17 @@ pub async fn run(
                 if let Some(v) = video.take() { stop_video(v); }
                 return Ok("stopped by daemon".into());
             }
-            // Stream changes start a new session process (see the daemon); nothing to do here.
-            Some(_) = changes.recv() => {}
+            // Bitrate changes go to the running encoder (M4.3); other stream changes start a new
+            // session process (see the daemon).
+            Some(c) = changes.recv() => {
+                if let (true, Some(kbps), Some(v)) = (c.bitrate_only(), c.bitrate_kbps, video.as_mut()) {
+                    tracing::info!("bitrate {} -> {kbps} kbps{}", v.info.bitrate_kbps, c.reason.as_deref().map(|r| format!(" (tablet: {r})")).unwrap_or_default());
+                    v.pipeline.set_bitrate(kbps);
+                    v.kbps.store(kbps, std::sync::atomic::Ordering::Relaxed);
+                    v.info.bitrate_kbps = kbps;
+                    emit(SessionEvent::AsideBitrate { kbps });
+                }
+            }
             Some(c) = cursor_rx.recv() => emit(SessionEvent::Cursor(c)),
             Some(s) = ime_rx.recv() => emit(SessionEvent::Ime(s)),
             Some(o) = input_updates.recv() => {
@@ -373,6 +390,13 @@ pub async fn run(
                 }
                 drop(d);
                 match fb.kind {
+                    // Round-trip probe (M4.3): answer at once, through the video socket.
+                    media::KIND_PING => {
+                        if let Some(v) = &video {
+                            pong_seq = pong_seq.wrapping_add(1);
+                            let _ = sock.send_to(&media::pong(&cipher, v.info.epoch, pong_seq, fb.last_good), from);
+                        }
+                    }
                     media::KIND_IDR_REQUEST => {
                         tracing::info!("tablet asked for a keyframe");
                         if let Some(v) = &video { v.pipeline.request_idr(); }

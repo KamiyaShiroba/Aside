@@ -58,6 +58,18 @@ object HostPrefs {
     /** 10-bit colour (HEVC Main10) when the tablet decodes it; on by default (design §8.1). */
     fun tenBit(context: Context, id: String) = prefs(context).getBoolean("tenBit:$id", true)
     fun setTenBit(context: Context, id: String, v: Boolean) = prefs(context).edit().putBoolean("tenBit:$id", v).apply()
+    /** Bitrate mode per link: custom slider (true) or presets; and each side's last value. */
+    private fun link(usb: Boolean) = if (usb) "Usb" else ""
+    fun bitrateCustom(context: Context, id: String, usb: Boolean) =
+        prefs(context).getBoolean("bitrateCustom${link(usb)}:$id", bitrate(context, id, usb).let { it > 0 && it !in listOf(20_000, 30_000, 50_000, 60_000, 100_000, 150_000) })
+    fun setBitrateCustom(context: Context, id: String, usb: Boolean, v: Boolean) = prefs(context).edit().putBoolean("bitrateCustom${link(usb)}:$id", v).apply()
+    fun presetKbps(context: Context, id: String, usb: Boolean) = prefs(context).getInt("bitratePreset${link(usb)}:$id", 0)
+    fun setPresetKbps(context: Context, id: String, usb: Boolean, v: Int) = prefs(context).edit().putInt("bitratePreset${link(usb)}:$id", v).apply()
+    fun customKbps(context: Context, id: String, usb: Boolean) = prefs(context).getInt("bitrateCustomKbps${link(usb)}:$id", 0)
+    fun setCustomKbps(context: Context, id: String, usb: Boolean, v: Int) = prefs(context).edit().putInt("bitrateCustomKbps${link(usb)}:$id", v).apply()
+    /** Bitrate adaptation (M4.3); off = the bitrate stays as set. */
+    fun adaptive(context: Context, id: String) = prefs(context).getBoolean("adaptive:$id", true)
+    fun setAdaptive(context: Context, id: String, v: Boolean) = prefs(context).edit().putBoolean("adaptive:$id", v).apply()
 }
 
 /** Result of a pairing attempt (aside-client pair::PairResult). */

@@ -281,6 +281,8 @@ pub async fn run(
     let mut status = Status { tray, state: TrayState::default() };
     let mut running: Option<Running> = None;
     // The PC's addresses, pushed to the tablet (HostAddrs).
+    // Last "bitrate lowered" notice (rate-limited).
+    let mut last_adapt_notice: Option<Instant> = None;
     let mut host_addrs: Vec<String> = Vec::new();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     loop {
@@ -329,6 +331,24 @@ pub async fn run(
                 Some(ManagerCmd::AsideMsg { id, msg }) => {
                     let Some(r) = running.as_mut().filter(|r| r.is_aside(id)) else { continue };
                     match msg {
+                        // Bitrate only (the tablet's adaptation, or its bitrate setting): the running
+                        // encoder takes it (M4.3).
+                        Msg::Stream(change) if change.bitrate_only() => {
+                            let kbps = change.bitrate_kbps.unwrap_or_default();
+                            if let Some(a) = r.aside.as_mut() {
+                                a.request.bitrate_kbps = kbps;
+                            }
+                            if let Some(reason) = change.reason.as_deref() {
+                                tracing::info!("{} lowered the bitrate to {kbps} kbps ({reason}, receiving {} kbps)", r.device, change.measured_kbps.unwrap_or_default());
+                                // One notice a minute at most: adaptation may step down several times.
+                                if last_adapt_notice.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(60)) {
+                                    last_adapt_notice = Some(Instant::now());
+                                    let key = if reason == "loss" { "notify-bitrate-loss" } else { "notify-bitrate-delay" };
+                                    status.notify(&s::s("notify-bitrate-lowered"), &s::t(key, &[("device", r.device.as_str().into()), ("mbps", (kbps / 1000).to_string().into())]));
+                                }
+                            }
+                            send_cmd(r, &SessionCmd::Stream(change)).await;
+                        }
                         Msg::Stream(change) => {
                             let old = running.take().unwrap();
                             match restart_aside(old, Some(change), bind, ev_tx.clone()).await {
@@ -447,6 +467,11 @@ pub async fn run(
                                 } else {
                                     let _ = a.out.send(Msg::StreamChanged(info));
                                 }
+                            }
+                        }
+                        SessionEvent::AsideBitrate { kbps } => {
+                            if let Some(info) = running.as_mut().and_then(|r| r.aside.as_mut()).and_then(|a| a.info.as_mut()) {
+                                info.bitrate_kbps = kbps;
                             }
                         }
                         SessionEvent::AsideStreamChanged(info) => {

@@ -233,6 +233,20 @@ pub struct StreamChange {
     /// Rotate the virtual display (0 / 90 / 180 / 270); comes with the matching cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orientation: Option<u32>,
+    /// Set when the tablet's adaptation lowered the bitrate (M4.3): `loss` or `delay`. The PC
+    /// shows a notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// What the tablet received at the time, kbps (with `reason`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_kbps: Option<u32>,
+}
+
+impl StreamChange {
+    /// Only the bitrate changes: the running encoder takes it, no new session process.
+    pub fn bitrate_only(&self) -> bool {
+        self.bitrate_kbps.is_some() && self.width.is_none() && self.height.is_none() && self.fps.is_none() && self.ten_bit.is_none() && self.orientation.is_none()
+    }
 }
 
 #[cfg(test)]

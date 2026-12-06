@@ -216,7 +216,21 @@
     <string name="net_usb_held_back">The tablet supports USB 3 but runs at USB 2.0. Use a USB 3 cable or another USB port on the PC for more speed.</string>
     <string name="bitrate_wifi">Wi-Fi</string>
     <string name="bitrate_usb">USB tethering</string>
-    <string name="bitrate_current">%1$s · current</string>
-    <string name="bitrate_auto_value">Auto · %1$d Mbps</string>
-    <string name="bitrate_usb2_high">On USB 2.0, above 100 Mbps may stutter.</string>
+    <string name="bitrate_title">Bitrate · %1$s</string>
+    <string name="bitrate_tab_preset">Presets</string>
+    <string name="bitrate_tab_custom">Custom</string>
+    <string name="bitrate_low">Low</string>
+    <string name="bitrate_mid">Medium</string>
+    <string name="bitrate_high">High</string>
+    <!-- M4.3 bitrate adaptation -->
+    <string name="bitrate_adaptive">Adjust bitrate automatically</string>
+    <string name="bitrate_adaptive_on">Lowers the bitrate when the network gets worse, and raises it again when it recovers.</string>
+    <string name="bitrate_adaptive_off">The bitrate stays as set. The picture may stutter when the network gets worse.</string>
+    <string name="bitrate_reduced">Now %1$d Mbps. It goes back up when the network recovers.</string>
+    <string name="adapt_loss">Packet loss rose. Bitrate lowered to %1$d Mbps.</string>
+    <string name="adapt_delay">Network delay rose. Bitrate lowered to %1$d Mbps.</string>
+    <string name="net_rtt">Round trip</string>
+    <string name="quality_good">Connection good</string>
+    <string name="quality_reduced">Bitrate lowered</string>
+    <string name="quality_poor">Connection poor</string>
 </resources>

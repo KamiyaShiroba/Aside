@@ -103,6 +103,8 @@ pub enum SessionEvent {
     AsideStarted(crate::v1::msg::StreamInfo),
     /// Aside session parameters changed (forwarded as `streamChanged`).
     AsideStreamChanged(crate::v1::msg::StreamInfo),
+    /// The running encoder took a new bitrate (not forwarded; the tablet asked for it).
+    AsideBitrate { kbps: u32 },
     /// The PC's cursor changed (only while the tablet draws the cursor itself).
     Cursor(crate::v1::msg::CursorShape),
     /// Text caret / reset for the tablet's input method (only while its page is open).

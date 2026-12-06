@@ -22,6 +22,9 @@ tray-menu-quit = 退出 { -brand }
 ## 通知
 notify-connected = 已连接副屏
 notify-connected-body = { $device } 正在串流
+notify-bitrate-lowered = 已降低码率
+notify-bitrate-loss = { $device } 的网络丢包增多，码率降到 { $mbps } Mbps
+notify-bitrate-delay = { $device } 的网络延迟升高，码率降到 { $mbps } Mbps
 notify-disconnected = 平板已断开
 notify-session-failed = 无法开始串流
 notify-mode-added = 已添加虚拟屏分辨率

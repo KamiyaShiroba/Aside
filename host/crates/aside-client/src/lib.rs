@@ -5,6 +5,7 @@
 //! The Kotlin side polls state (`hosts()` as JSON) instead of receiving callbacks: simpler JNI,
 //! and the UI only needs to refresh about once a second.
 
+pub mod adapt;
 #[cfg(target_os = "android")]
 pub mod decoder;
 pub mod hosts;
@@ -220,7 +221,16 @@ mod jni_api {
                 bitrate_kbps: some(bitrate_kbps),
                 ten_bit: (ten_bit >= 0).then_some(ten_bit == 1),
                 orientation: (orientation >= 0).then_some(orientation as u32),
+                ..Default::default()
             });
+        }
+    }
+
+    /// Bitrate adaptation on / off (M4.3 "lock parameters").
+    #[no_mangle]
+    pub extern "system" fn Java_dev_aside_client_Native_streamAdaptive(_env: JNIEnv, _class: JClass, on: jni::sys::jboolean) {
+        if let Some(s) = STREAM.lock().unwrap().as_ref() {
+            s.set_adaptive(on != 0);
         }
     }
 

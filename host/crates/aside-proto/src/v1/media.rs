@@ -21,10 +21,17 @@ pub const MIN_PARITY: usize = 2;
 
 pub const KIND_VIDEO: u8 = 1;
 pub const KIND_HEARTBEAT: u8 = 2;
+/// Host -> client: answer to `KIND_PING`, echoing its timestamp (`VideoHeader::frame_len`).
+/// Sent from the video socket, so it waits in the same queues as the video: the round trip
+/// shows queueing on the way to the tablet (M4.3).
+pub const KIND_PONG: u8 = 3;
 pub const KIND_KEEPALIVE: u8 = 0x10;
 pub const KIND_IDR_REQUEST: u8 = 0x11;
 /// Lost frames: continue from a long-term reference at or before `last_good` (or a keyframe).
 pub const KIND_RECOVER: u8 = 0x12;
+/// Client -> host: keep-alive that asks for a `KIND_PONG`; `last_good` carries the client's
+/// timestamp (ms) instead.
+pub const KIND_PING: u8 = 0x13;
 /// Client -> host: one input event (`crate::input::encode` format) in the body. Sent twice;
 /// the host drops the duplicate by sequence number.
 pub const KIND_INPUT: u8 = 0x20;
@@ -243,6 +250,16 @@ impl Packetizer {
     }
 }
 
+/// Answer to a ping (`KIND_PONG`). `seq` must not repeat under one key (it is the nonce).
+pub fn pong(cipher: &Cipher, epoch: u16, seq: u32, echo: u32) -> Vec<u8> {
+    let h = VideoHeader { kind: KIND_PONG, frame: seq, frame_len: echo, epoch, ..Default::default() };
+    let mut p = vec![0u8; VIDEO_HEADER];
+    h.write(&mut p);
+    // Block 0xFE keeps the nonce apart from frames and heartbeats.
+    cipher.seal(video_nonce(seq, 0xFE, 0xFFFF), &mut p, VIDEO_HEADER);
+    p
+}
+
 /// A complete access unit, ready for the decoder.
 #[derive(Debug)]
 pub struct Frame {
@@ -262,6 +279,8 @@ pub struct Frame {
 pub enum Event {
     Frame(Frame),
     Heartbeat { frame: u32, epoch: u16 },
+    /// Answer to our ping: the timestamp we sent.
+    Pong { echo: u32 },
 }
 
 struct Block {
@@ -328,6 +347,13 @@ impl Reassembler {
                 return None;
             }
             return Some(Event::Heartbeat { frame: h.frame, epoch: h.epoch });
+        }
+        if h.kind == KIND_PONG {
+            if self.cipher.open(video_nonce(h.frame, 0xFE, 0xFFFF), buf, VIDEO_HEADER).is_none() {
+                self.stats.bad += 1;
+                return None;
+            }
+            return Some(Event::Pong { echo: h.frame_len });
         }
         if h.kind != KIND_VIDEO {
             self.stats.bad += 1;
@@ -587,6 +613,8 @@ mod tests {
         frames(&mut r, pk.packetize(&[1, 2, 3], true, false, 0));
         let mut hb = pk.heartbeat();
         assert!(matches!(r.push(&mut hb), Some(Event::Heartbeat { frame: 1, epoch: 3 })));
+        let mut po = pong(&c, 3, 5, 777);
+        assert!(matches!(r.push(&mut po), Some(Event::Pong { echo: 777 })));
         let mut fb = feedback(&c, KIND_RECOVER, 7, 1234);
         assert_eq!(parse_feedback(&c, &mut fb), Some(Feedback { kind: KIND_RECOVER, seq: 7, last_good: 1234, body: 1234u32.to_le_bytes().to_vec() }));
         let ev = crate::input::encode(&crate::input::InputEvent::Button { button: 1, down: true });

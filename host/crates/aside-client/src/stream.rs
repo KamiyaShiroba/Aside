@@ -87,6 +87,19 @@ pub struct StreamStats {
     /// fastest the tablet supports.
     pub usb_mbps: u32,
     pub usb_capable_mbps: u32,
+    /// Bitrate adaptation (M4.3): on / off ("lock parameters"), the user's bitrate (ceiling;
+    /// `bitrate_kbps` is what the PC encodes at now).
+    pub adaptive: bool,
+    pub target_kbps: u32,
+    /// good | reduced | poor (the connection indicator, design §9.8).
+    pub quality: String,
+    /// Ping round trip over the last second, and how much of it is queueing.
+    pub rtt_ms: f32,
+    pub queue_ms: f32,
+    /// Bumped each time adaptation lowers the bitrate (the UI shows a banner);
+    /// `adapt_reason` is loss | delay.
+    pub adapt_serial: u32,
+    pub adapt_reason: Option<String>,
 }
 
 /// Shared between the decoder's output side and the stream.
@@ -148,6 +161,11 @@ struct Shared {
     host_addrs: Mutex<Vec<IpAddr>>,
     /// No new attempt to move to a better path before this (after a failed one).
     next_migrate: Mutex<Instant>,
+    /// Bitrate adaptation (M4.3).
+    adapt: Mutex<crate::adapt::Adapt>,
+    /// Datagrams received and frames lost to the network, since the start (adaptation input).
+    datagrams: AtomicU64,
+    net_lost: AtomicU64,
 }
 
 impl Shared {
@@ -183,7 +201,32 @@ impl Stream {
     }
 
     pub fn change(&self, c: StreamChange) {
+        if let Some(kbps) = c.bitrate_kbps {
+            // The user's bitrate: the new ceiling for adaptation.
+            self.shared.adapt.lock().unwrap().set_target(kbps);
+            let mut s = self.shared.stats.lock().unwrap();
+            s.target_kbps = kbps;
+            s.bitrate_kbps = kbps;
+        }
         let _ = self.cmds.send(Msg::Stream(c));
+    }
+
+    /// Bitrate adaptation on / off ("lock parameters"). Off goes back to the user's bitrate.
+    pub fn set_adaptive(&self, on: bool) {
+        let target = {
+            let mut a = self.shared.adapt.lock().unwrap();
+            a.enabled = on;
+            (!on && a.current != a.target).then(|| {
+                a.current = a.target;
+                a.target
+            })
+        };
+        let mut s = self.shared.stats.lock().unwrap();
+        s.adaptive = on;
+        if let Some(kbps) = target {
+            s.bitrate_kbps = kbps;
+            let _ = self.cmds.send(Msg::Stream(StreamChange { bitrate_kbps: Some(kbps), ..Default::default() }));
+        }
     }
 
     /// Queues one input event; `flush_input` sends the batch. Every packet the tablet sends
@@ -298,7 +341,13 @@ fn set_state(shared: &Shared, state: &str, error: Option<&str>, message: Option<
 /// Starts streaming from a paired host. Returns at once; progress shows in `stats_json()`.
 pub fn start(core: &'static Core, host_id: &str, req: StartRequest, decoder: Box<dyn Decoder>, render: Arc<RenderCounter>) -> Stream {
     let shared = Arc::new(Shared {
-        stats: Mutex::new(StreamStats { state: "connecting".into(), ..Default::default() }),
+        stats: Mutex::new(StreamStats {
+            state: "connecting".into(),
+            adaptive: true,
+            target_kbps: req.bitrate_kbps,
+            quality: "good".into(),
+            ..Default::default()
+        }),
         stop: AtomicBool::new(false),
         infos: Mutex::new(HashMap::new()),
         keying: Mutex::new(None),
@@ -321,6 +370,9 @@ pub fn start(core: &'static Core, host_id: &str, req: StartRequest, decoder: Box
         resume_token: Mutex::new(String::new()),
         host_addrs: Mutex::new(Vec::new()),
         next_migrate: Mutex::new(Instant::now()),
+        adapt: Mutex::new(crate::adapt::Adapt::new(req.bitrate_kbps)),
+        datagrams: AtomicU64::new(0),
+        net_lost: AtomicU64::new(0),
     });
     let (tx, rx) = mpsc::unbounded_channel();
     let host_id = host_id.to_string();
@@ -563,7 +615,17 @@ fn apply_info(shared: &Shared, udp: &UdpSocket, host: SocketAddr, info: StreamIn
     s.codec = info.codec;
     s.bit_depth = info.bit_depth;
     s.bitrate_kbps = info.bitrate_kbps;
+    shared.adapt.lock().unwrap().reported(info.bitrate_kbps);
     Ok(())
+}
+
+/// Keep-alive that asks the PC for a pong carrying `now` (ms since the stream started).
+fn send_ping(udp: &UdpSocket, shared: &Shared) {
+    let k = shared.keying.lock().unwrap();
+    if let Some(k) = k.as_ref() {
+        let n = shared.seq.fetch_add(1, Ordering::Relaxed);
+        let _ = udp.send(&media::feedback(&k.cipher, media::KIND_PING, n, shared.t0.elapsed().as_millis() as u32));
+    }
 }
 
 /// Feedback datagram (keep-alive / keyframe request) with the current key.
@@ -715,11 +777,33 @@ async fn control(core: &'static Core, host_id: &str, mut req: StartRequest, deco
     result
 }
 
+/// Once a second: feed the adaptation and publish what it decided. Returns the bitrate change
+/// to send, if any.
+fn adapt_tick(shared: &Shared) -> Option<StreamChange> {
+    let (recv_kbps, repaired) = {
+        let s = shared.stats.lock().unwrap();
+        ((s.mbps * 1000.0) as u32, s.recovered_shards)
+    };
+    let tick = shared.adapt.lock().unwrap().tick(shared.net_lost.load(Ordering::Relaxed), repaired, shared.datagrams.load(Ordering::Relaxed), recv_kbps);
+    let mut s = shared.stats.lock().unwrap();
+    s.quality = tick.quality.code().into();
+    s.rtt_ms = tick.rtt_ms;
+    s.queue_ms = tick.queue_ms;
+    let (kbps, why) = tick.change?;
+    s.bitrate_kbps = kbps;
+    if let Some(r) = why {
+        s.adapt_serial = s.adapt_serial.wrapping_add(1);
+        s.adapt_reason = Some(r.code().into());
+    }
+    Some(StreamChange { bitrate_kbps: Some(kbps), reason: why.map(|r| r.code().into()), measured_kbps: why.map(|_| recv_kbps), ..Default::default() })
+}
+
 /// Runs one control connection until the user stops, the PC ends the session, or the network
 /// is lost (connection closed, or no picture for RECONNECT_AFTER).
 async fn run_conn(conn: &mut Conn, udp: &UdpSocket, shared: &Shared, cmds: &mut mpsc::UnboundedReceiver<Msg>) -> Result<Outcome> {
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut last_path_check = Instant::now();
+    let mut last_adapt = Instant::now();
     loop {
         tokio::select! {
             _ = tick.tick() => {
@@ -728,6 +812,14 @@ async fn run_conn(conn: &mut Conn, udp: &UdpSocket, shared: &Shared, cmds: &mut 
                 }
                 if shared.since_video() > RECONNECT_AFTER {
                     return Ok(Outcome::Lost);
+                }
+                if last_adapt.elapsed() >= Duration::from_secs(1) {
+                    last_adapt = Instant::now();
+                    if let Some(c) = adapt_tick(shared) {
+                        if write_msg(&mut conn.wr, &Msg::Stream(c)).await.is_err() {
+                            return Ok(Outcome::Lost);
+                        }
+                    }
                 }
                 if last_path_check.elapsed() >= PATH_CHECK {
                     last_path_check = Instant::now();
@@ -810,6 +902,8 @@ const STALL_RESTART: Duration = Duration::from_millis(400);
 /// Keep-alives this often: frequent uplink traffic keeps the tablet's Wi-Fi radio fully awake
 /// (with sparse uplink, power saving parks it and the access point delivers video in bursts).
 const KEEPALIVE: Duration = Duration::from_millis(20);
+/// One keep-alive in this many is a ping (10 round-trip samples a second).
+const PING_EVERY: u32 = 5;
 /// Minimum gap between recovery / keyframe requests.
 const IDR_INTERVAL: Duration = Duration::from_millis(200);
 /// Recovery requests without an answer before asking for a keyframe instead.
@@ -862,6 +956,7 @@ fn receive(udp: UdpSocket, decoder: Box<dyn Decoder>, shared: Arc<Shared>) {
     // Per-second meters.
     let (mut win, mut frames, mut bytes, mut host_lat, mut lat_n) = (Instant::now(), 0u32, 0u64, 0u64, 0u32);
     let mut idle = false;
+    let mut keepalives = 0u32;
 
     while !shared.stop.load(Ordering::Acquire) {
         let v = shared.keying_version.load(Ordering::Acquire);
@@ -880,6 +975,7 @@ fn receive(udp: UdpSocket, decoder: Box<dyn Decoder>, shared: Arc<Shared>) {
         match udp.recv(&mut buf) {
             Ok(n) => {
                 bytes += n as u64;
+                shared.datagrams.fetch_add(1, Ordering::Relaxed);
                 // Packets of an epoch / session we've moved away from (or not yet keyed).
                 let Some(ra) = r.as_mut().filter(|_| VideoHeader::parse(&buf[..n]).is_some_and(|h| h.epoch == epoch)) else { continue };
                 let event = ra.push(&mut buf[..n]);
@@ -930,6 +1026,12 @@ fn receive(udp: UdpSocket, decoder: Box<dyn Decoder>, shared: Arc<Shared>) {
                             }
                         }
                     }
+                    Some(Event::Pong { echo }) => {
+                        let rtt = (shared.t0.elapsed().as_millis() as u32).wrapping_sub(echo);
+                        if rtt < 10_000 {
+                            shared.adapt.lock().unwrap().rtt(rtt as f32);
+                        }
+                    }
                     Some(Event::Heartbeat { .. }) => {
                         shared.saw_video();
                         idle = true;
@@ -945,7 +1047,13 @@ fn receive(udp: UdpSocket, decoder: Box<dyn Decoder>, shared: Arc<Shared>) {
             }
         }
         if last_keepalive.elapsed() >= KEEPALIVE {
-            send_feedback(&udp, &shared, media::KIND_KEEPALIVE);
+            // Every PING_EVERY-th keep-alive is a ping (round trip for adaptation).
+            keepalives = keepalives.wrapping_add(1);
+            if keepalives % PING_EVERY == 0 {
+                send_ping(&udp, &shared);
+            } else {
+                send_feedback(&udp, &shared, media::KIND_KEEPALIVE);
+            }
             last_keepalive = Instant::now();
         }
         let since = shared.since_video();
@@ -1012,6 +1120,7 @@ fn receive(udp: UdpSocket, decoder: Box<dyn Decoder>, shared: Arc<Shared>) {
             s.rendered_fps = rendered as f32 / secs;
             s.mbps = bytes as f32 * 8.0 / secs / 1e6;
             s.lost_frames = lost_base + lost + dropped;
+            shared.net_lost.store(lost_base + lost, Ordering::Relaxed);
             s.recovered_shards = repaired_base + repaired;
             s.host_latency_ms = if lat_n > 0 { host_lat as f32 / lat_n as f32 / 10.0 } else { 0.0 };
             s.decode_latency_ms = if decoded > 0 { dec_us as f32 / decoded as f32 / 1000.0 } else { 0.0 };

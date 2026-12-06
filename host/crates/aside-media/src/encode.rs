@@ -163,6 +163,7 @@ pub struct Encoder {
     events: IMFMediaEventGenerator,
     codec_api: Option<ICodecAPI>,
     bitrate_bps: u32,
+    fps: u32,
     boosted: bool,
     boost_logged: bool,
     provides_samples: bool,
@@ -309,6 +310,7 @@ impl Encoder {
                 events,
                 codec_api,
                 bitrate_bps,
+                fps,
                 boosted: false,
                 boost_logged: false,
                 provides_samples,
@@ -364,6 +366,21 @@ impl Encoder {
         };
         self.boosted = on;
         ok
+    }
+
+    /// New target bitrate for the running encoder (M4.3 adaptation): mean, max and VBV size.
+    /// Returns whether the encoder accepted it.
+    pub fn set_bitrate(&mut self, bps: u32) -> bool {
+        let Some(api) = &self.codec_api else { return false };
+        self.bitrate_bps = bps;
+        let vbv_frames: u32 = std::env::var("ASIDE_VBV_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(VBV_FRAMES);
+        let mean = if self.boosted { bps.saturating_mul(REFINE_BITRATE_X) } else { bps };
+        unsafe {
+            let ok = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &var_u32(mean)).is_ok();
+            let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &var_u32(bps));
+            let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &var_u32(bps / self.fps.max(1) * vbv_frames));
+            ok
+        }
     }
 
     /// Which optional encoder controls this MFT implements (diagnostics).
