@@ -28,6 +28,7 @@ const ID_LOGS: usize = 20;
 const ID_RECALL: usize = 30;
 const ID_SETTINGS: usize = 40;
 const ID_ADD_DEVICE: usize = 41;
+const ID_FIX_ROUTE: usize = 50;
 const ID_DEVICE_BASE: usize = 1000;
 const ID_QUIT: usize = 99;
 
@@ -57,6 +58,9 @@ pub enum TrayCmd {
     /// An untrusted device wants to connect.
     AskConnect { device: String, addr: String, reply: oneshot::Sender<Approval> },
     Devices(Vec<DeviceEntry>),
+    /// A tablet's USB tethering may take the PC's internet traffic (interface index to fix), or
+    /// no longer does (None).
+    RouteFix(Option<u32>),
     /// Mouse guard and the recall shortcut. Reply: whether the shortcut was registered
     /// (true when it is disabled).
     Apply { mouse_guard: bool, recall: Option<Hotkey>, reply: oneshot::Sender<bool> },
@@ -143,6 +147,10 @@ struct Inner {
     recall_label: Option<String>,
     vd: Option<desktop::VirtualDisplay>,
     devices: Vec<DeviceEntry>,
+    /// Interface index of a tethering adapter that competes for the default route.
+    route_fix: Option<u32>,
+    /// Interfaces already asked about since start (one dialog per adapter, then the menu).
+    route_asked: Vec<u32>,
 }
 
 const HOTKEY_RECALL: i32 = 1;
@@ -246,7 +254,7 @@ fn run(queue: Arc<Mutex<VecDeque<TrayCmd>>>, events: mpsc::UnboundedSender<TrayE
         // Until the daemon applies the settings (right after start).
         let guard_enabled = false;
         INNER.with(|i| {
-            *i.borrow_mut() = Some(Inner { hwnd, queue, events, state: TrayState::default(), icon, taskbar_created, guard_enabled, recall_label: None, vd: None, devices: Vec::new() });
+            *i.borrow_mut() = Some(Inner { hwnd, queue, events, state: TrayState::default(), icon, taskbar_created, guard_enabled, recall_label: None, vd: None, devices: Vec::new(), route_fix: None, route_asked: Vec::new() });
         });
         add_icon();
         refresh_virtual_display();
@@ -322,6 +330,15 @@ unsafe fn set_state_inner(st: TrayState) {
     });
 }
 
+/// Puts the tethering adapter behind the PC's own connection (interface metric 9000, kept by
+/// Windows for this adapter). Needs an administrator: Windows asks (UAC).
+unsafe fn fix_route(if_index: u32) {
+    let args = wz(&format!("/c netsh interface ipv4 set interface {if_index} metric=9000 & netsh interface ipv6 set interface {if_index} metric=9000"));
+    let r = ShellExecuteW(None, w!("runas"), w!("cmd.exe"), PCWSTR(args.as_ptr()), None, SW_HIDE);
+    // > 32: started; otherwise refused at the UAC prompt or failed.
+    tracing::info!("route fix for interface {if_index}: ShellExecute returned {}", r.0 as isize);
+}
+
 unsafe fn notify(title: &str, body: &str) {
     INNER.with(|i| {
         let b = i.borrow();
@@ -373,6 +390,11 @@ unsafe fn show_menu(hwnd: HWND) {
     let dis: Vec<u16> = s::s("tray-menu-disconnect").encode_utf16().chain([0]).collect();
     let dis_flags = if st.connected.is_empty() { MF_STRING | MF_GRAYED } else { MF_STRING };
     let _ = AppendMenuW(menu, dis_flags, ID_DISCONNECT, PCWSTR(dis.as_ptr()));
+    let route_fix = INNER.with(|i| i.borrow().as_ref().and_then(|x| x.route_fix));
+    if route_fix.is_some() {
+        let t = wz(&s::s("tray-menu-fix-route"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_FIX_ROUTE, PCWSTR(t.as_ptr()));
+    }
     if let Some(sub) = devices_submenu(&devices) {
         let t = wz(&s::s("tray-menu-devices"));
         let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr()));
@@ -401,6 +423,12 @@ unsafe fn show_menu(hwnd: HWND) {
     let _ = DestroyMenu(menu);
     if cmd.0 as usize == ID_RECALL {
         recall();
+        return;
+    }
+    if cmd.0 as usize == ID_FIX_ROUTE {
+        if let Some(idx) = route_fix {
+            fix_route(idx);
+        }
         return;
     }
     let c = cmd.0 as usize;
@@ -437,6 +465,26 @@ unsafe fn drain_commands() {
         match cmd {
             TrayCmd::State(st) => set_state(st),
             TrayCmd::Notify { title, body } => notify(&title, &body),
+            TrayCmd::RouteFix(v) => {
+                // First time for this adapter: explain, then Windows asks for an administrator.
+                // "Cancel" (or a refused UAC prompt) leaves the fix in the tray menu.
+                let ask = INNER.with(|i| {
+                    let mut b = i.borrow_mut();
+                    let Some(x) = b.as_mut() else { return None };
+                    x.route_fix = v;
+                    let idx = v?;
+                    if x.route_asked.contains(&idx) {
+                        return None;
+                    }
+                    x.route_asked.push(idx);
+                    Some(idx)
+                });
+                if let Some(idx) = ask {
+                    if route_dialog() {
+                        fix_route(idx);
+                    }
+                }
+            }
             TrayCmd::AskPin { device, addr, reply } => {
                 let pin = ask_pin_dialog(&device, &addr);
                 let _ = reply.send(pin);
@@ -740,6 +788,50 @@ extern "system" fn connect_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+/// "USB tethering may take over this PC's internet; an administrator prompt follows." A
+/// standard Windows task dialog, with the administrator shield on "Continue".
+/// True = Continue.
+unsafe fn route_dialog() -> bool {
+    use windows::Win32::UI::Controls::*;
+    const ID_CONTINUE: i32 = 100;
+    unsafe extern "system" fn callback(hwnd: HWND, msg: TASKDIALOG_NOTIFICATIONS, _wp: WPARAM, _lp: LPARAM, _data: isize) -> windows::core::HRESULT {
+        if msg == TDN_CREATED {
+            SendMessageW(hwnd, TDM_SET_BUTTON_ELEVATION_REQUIRED_STATE.0 as u32, Some(WPARAM(ID_CONTINUE as usize)), Some(LPARAM(1)));
+            let _ = SetForegroundWindow(hwnd);
+        }
+        windows::core::HRESULT(0)
+    }
+    let title = wz(&s::s("dialog-route-title"));
+    let main = wz(&s::s("dialog-route-main"));
+    let body = wz(&s::s("dialog-route-prompt"));
+    let cont = wz(&s::s("dialog-continue"));
+    let cancel = wz(&s::s("dialog-cancel"));
+    let buttons = [
+        TASKDIALOG_BUTTON { nButtonID: ID_CONTINUE, pszButtonText: PCWSTR(cont.as_ptr()) },
+        TASKDIALOG_BUTTON { nButtonID: IDCANCEL.0, pszButtonText: PCWSTR(cancel.as_ptr()) },
+    ];
+    let cfg = TASKDIALOGCONFIG {
+        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        pszWindowTitle: PCWSTR(title.as_ptr()),
+        pszMainInstruction: PCWSTR(main.as_ptr()),
+        pszContent: PCWSTR(body.as_ptr()),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: ID_CONTINUE,
+        pfCallback: Some(callback),
+        ..Default::default()
+    };
+    let mut pressed = 0i32;
+    match TaskDialogIndirect(&cfg, Some(&mut pressed), None, None) {
+        Ok(()) => pressed == ID_CONTINUE,
+        Err(e) => {
+            tracing::warn!("network settings dialog failed: {e}");
+            false
         }
     }
 }

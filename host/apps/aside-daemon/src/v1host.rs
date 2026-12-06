@@ -142,6 +142,9 @@ impl aside_proto::v1::server::HostInfo for V1Host {
     fn input_blocked(&self, cert_der: &[u8]) -> bool {
         self.clients.is_paired_cert(cert_der).is_some_and(|c| c.block_input)
     }
+    fn usb_link(&self, peer: std::net::SocketAddr) -> Option<aside_proto::v1::msg::UsbInfo> {
+        crate::usblink::for_peer(peer.ip()).map(|l| aside_proto::v1::msg::UsbInfo { mbps: l.mbps, capable_mbps: l.capable_mbps })
+    }
 
     fn client_status(&self, cert_der: &[u8]) -> (bool, bool) {
         match self.clients.is_paired_cert(cert_der) {
@@ -177,6 +180,21 @@ impl aside_proto::v1::server::HostInfo for V1Host {
                 .send(ManagerCmd::StartAside { id, device, cert: req.cert, client, request: req.request, out })
                 .map_err(|_| (ErrorCode::Busy, "host is shutting down".to_string()))?;
             Ok(Box::new(Link { id, sessions }) as Box<dyn SessionLink>)
+        })
+    }
+
+    fn resume_session(&self, req: aside_proto::v1::server::ResumeRequest, out: tokio::sync::mpsc::UnboundedSender<aside_proto::v1::Msg>) -> aside_proto::v1::server::ResumeFuture {
+        let sessions = self.sessions.clone();
+        let id = self.next_session.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async move {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            sessions
+                .send(ManagerCmd::ResumeAside { id, cert: req.cert, token: req.token, client_ip: req.peer.ip(), out, reply })
+                .map_err(|_| (ErrorCode::Busy, "host is shutting down".to_string()))?;
+            match rx.await {
+                Ok(Ok(info)) => Ok((Box::new(Link { id, sessions }) as Box<dyn SessionLink>, info)),
+                _ => Err((ErrorCode::SessionGone, "no session to resume".to_string())),
+            }
         })
     }
 

@@ -8,6 +8,7 @@
 #[cfg(target_os = "android")]
 pub mod decoder;
 pub mod hosts;
+pub mod net;
 pub mod pair;
 pub mod paired;
 pub mod stream;

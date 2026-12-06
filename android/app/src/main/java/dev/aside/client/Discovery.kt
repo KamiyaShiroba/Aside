@@ -30,6 +30,8 @@ data class DiscoveredHost(
     val error: String?,
     val online: Boolean,
     val known: Boolean,
+    /** Reached over USB tethering. */
+    val usb: Boolean = false,
 )
 
 /** Per-PC choices made on this tablet. */
@@ -48,9 +50,10 @@ object HostPrefs {
     fun fps(context: Context, id: String) = prefs(context).getInt("fps:$id", 0)
     fun setFps(context: Context, id: String, v: Int) = prefs(context).edit().putInt("fps:$id", v).apply()
 
-    /** Bitrate in kbps; 0 = automatic. */
-    fun bitrate(context: Context, id: String) = prefs(context).getInt("bitrate:$id", 0)
-    fun setBitrate(context: Context, id: String, v: Int) = prefs(context).edit().putInt("bitrate:$id", v).apply()
+    /** Bitrate in kbps for Wi-Fi or USB tethering; 0 = automatic. */
+    fun bitrate(context: Context, id: String, usb: Boolean) = prefs(context).getInt(bitrateKey(id, usb), 0)
+    fun setBitrate(context: Context, id: String, usb: Boolean, v: Int) = prefs(context).edit().putInt(bitrateKey(id, usb), v).apply()
+    private fun bitrateKey(id: String, usb: Boolean) = if (usb) "bitrateUsb:$id" else "bitrate:$id"
 
     /** 10-bit colour (HEVC Main10) when the tablet decodes it; on by default (design §8.1). */
     fun tenBit(context: Context, id: String) = prefs(context).getBoolean("tenBit:$id", true)
@@ -87,6 +90,7 @@ private fun parseHosts(json: String): List<DiscoveredHost> {
             error = if (o.isNull("error")) null else o.optString("error"),
             online = o.optBoolean("online", true),
             known = o.optBoolean("known"),
+            usb = o.optBoolean("usb"),
         )
     }
 }

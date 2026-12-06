@@ -54,6 +54,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.aside.client.DiscoveredHost
 import dev.aside.client.R
+import dev.aside.client.UsbTether
+import dev.aside.client.rememberUsbTether
+import androidx.compose.material.icons.outlined.Usb
+import androidx.compose.material3.Button
 import dev.aside.client.Native
 import android.widget.Toast
 import androidx.compose.material3.AlertDialog
@@ -113,6 +117,9 @@ fun ComputersScreen(hosts: List<DiscoveredHost>, lan: LocalNetworkPermission, on
     val onlineTitle = stringResource(R.string.computers_online, online.size)
     val offlineTitle = stringResource(R.string.computers_offline, offline.size)
     val pairedMsg = stringResource(R.string.pair_done, "%s")
+    val tether = rememberUsbTether()
+    // "Not now" holds until the cable comes out.
+    var tetherDismissed by remember(tether.cable) { mutableStateOf(false) }
 
     val onCard: (Computer) -> Unit = { c ->
         when {
@@ -157,6 +164,9 @@ fun ComputersScreen(hosts: List<DiscoveredHost>, lan: LocalNetworkPermission, on
             } else if (online.isEmpty()) {
                 item { EmptyState() }
             }
+            if (lan.allowed && tether.cable && !tether.tethering && !tetherDismissed) {
+                item(key = "usb-tether") { UsbTetherCard(onLater = { tetherDismissed = true }) }
+            }
             val onMore: (Computer) -> Unit = { details = it.id }
             group("online", onlineTitle, online, onlineOpen, onCard, onMore) { onlineOpen = !onlineOpen }
             group("offline", offlineTitle, offline, offlineOpen, onCard, onMore) { offlineOpen = !offlineOpen }
@@ -180,6 +190,26 @@ fun ComputersScreen(hosts: List<DiscoveredHost>, lan: LocalNetworkPermission, on
             confirmButton = { TextButton(onClick = { Native.forget(c.id); forget = null }) { Text(stringResource(R.string.computers_forget)) } },
             dismissButton = { TextButton(onClick = { forget = null }) { Text(stringResource(R.string.pair_cancel)) } },
         )
+    }
+}
+
+/** A cable to a computer is in but USB tethering is off: offer the system's tethering page. */
+@Composable
+private fun UsbTetherCard(onLater: () -> Unit) {
+    val context = LocalContext.current
+    Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
+        Row(Modifier.padding(horizontal = 20.dp, vertical = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Outlined.Usb, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp))
+            Spacer(Modifier.width(16.dp))
+            Column(Modifier.weight(1f)) {
+                Text(stringResource(R.string.usb_cable_title), fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                Spacer(Modifier.height(4.dp))
+                Text(stringResource(R.string.usb_cable_body), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+            }
+            Spacer(Modifier.width(12.dp))
+            TextButton(onClick = onLater) { Text(stringResource(R.string.usb_cable_later)) }
+            Button(onClick = { UsbTether.openSettings(context) }) { Text(stringResource(R.string.usb_cable_open)) }
+        }
     }
 }
 
@@ -267,7 +297,7 @@ private fun ComputerCard(c: Computer, onMore: () -> Unit, onClick: () -> Unit) {
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        stringResource(
+                        (if (c.online && c.host.usb) "USB · " else "") + stringResource(
                             when (c.state) {
                                 ComputerState.Connecting -> R.string.computers_connecting
                                 ComputerState.Unreachable -> R.string.computers_unreachable

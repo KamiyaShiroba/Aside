@@ -37,6 +37,8 @@ pub fn advertise(name: &str, host_id: &str, fingerprint: &str, port: u16) -> Res
     let host = format!("{}.local.", name.replace(' ', "-"));
     let info = ServiceInfo::new(SERVICE_TYPE, name, &host, "", port, Some(txt))?.enable_addr_auto();
     let fullname = info.get_fullname().to_string();
+    // Announce on a new network (USB tethering coming up) within a second, not five.
+    let _ = daemon.set_ip_check_interval(1);
     daemon.register(info)?;
     tracing::info!("mDNS: advertising {name} as {SERVICE_TYPE} on port {port}");
     Ok(Advertisement { daemon, fullname })
@@ -61,11 +63,39 @@ pub enum Event {
     Lost { key: String },
 }
 
-/// Starts browsing; events arrive on the returned receiver until the daemon is dropped/shut down.
-pub fn browse() -> Result<(ServiceDaemon, std::sync::mpsc::Receiver<Event>)> {
+/// An active browse. Events arrive on the receiver `browse` returned until `shutdown`.
+pub struct Browser {
+    daemon: ServiceDaemon,
+    tx: std::sync::mpsc::Sender<Event>,
+}
+
+impl Browser {
+    /// Asks the network again now (a new interface came up, or periodically): the daemon's own
+    /// retries back off to an hour, and it doesn't query when an interface appears.
+    pub fn requery(&self) -> Result<()> {
+        // Stop first so the old listener (and its forwarding thread) goes away.
+        let _ = self.daemon.stop_browse(SERVICE_TYPE);
+        let rx = self.daemon.browse(SERVICE_TYPE)?;
+        forward(rx, self.tx.clone())
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.daemon.shutdown();
+    }
+}
+
+/// Starts browsing; events arrive on the returned receiver until the browser is shut down.
+pub fn browse() -> Result<(Browser, std::sync::mpsc::Receiver<Event>)> {
     let daemon = ServiceDaemon::new()?;
+    // Notice a new network (USB tethering coming up) within a second.
+    let _ = daemon.set_ip_check_interval(1);
     let rx = daemon.browse(SERVICE_TYPE)?;
     let (tx, out) = std::sync::mpsc::channel();
+    forward(rx, tx.clone())?;
+    Ok((Browser { daemon, tx }, out))
+}
+
+fn forward(rx: mdns_sd::Receiver<ServiceEvent>, tx: std::sync::mpsc::Sender<Event>) -> Result<()> {
     std::thread::Builder::new().name("aside-mdns".into()).spawn(move || {
         while let Ok(ev) = rx.recv() {
             let ev = match ev {
@@ -85,6 +115,7 @@ pub fn browse() -> Result<(ServiceDaemon, std::sync::mpsc::Receiver<Event>)> {
                     })
                 }
                 ServiceEvent::ServiceRemoved(_, fullname) => Event::Lost { key: fullname },
+                ServiceEvent::SearchStopped(_) => break,
                 _ => continue,
             };
             if tx.send(ev).is_err() {
@@ -92,5 +123,5 @@ pub fn browse() -> Result<(ServiceDaemon, std::sync::mpsc::Receiver<Event>)> {
             }
         }
     })?;
-    Ok((daemon, out))
+    Ok(())
 }

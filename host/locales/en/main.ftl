@@ -19,7 +19,8 @@ tray-menu-logs = Open log folder
 tray-menu-quit = Quit { -brand }
 
 ## Notifications
-notify-connected = Tablet connected
+notify-connected = Second screen connected
+notify-connected-body = { $device } is streaming
 notify-disconnected = Tablet disconnected
 notify-session-failed = Couldn't start streaming
 notify-mode-added = Virtual display resolution added
@@ -123,3 +124,8 @@ settings-shortcut-failed = Couldn't register this shortcut; another app may be u
 settings-language = Language
 settings-language-auto = Same as Windows
 settings-version = Version { $version }
+dialog-route-title = { -brand }
+dialog-route-main = USB tethering from the tablet may take over this PC's internet
+dialog-route-prompt = Requires administrator approval. Afterwards this PC reaches the internet only through its own network.
+dialog-continue = Continue
+tray-menu-fix-route = Fix Network Connection…

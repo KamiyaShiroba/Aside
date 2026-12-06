@@ -20,7 +20,8 @@ tray-menu-logs = 打开日志文件夹
 tray-menu-quit = 退出 { -brand }
 
 ## 通知
-notify-connected = 平板已连接
+notify-connected = 已连接副屏
+notify-connected-body = { $device } 正在串流
 notify-disconnected = 平板已断开
 notify-session-failed = 无法开始串流
 notify-mode-added = 已添加虚拟屏分辨率
@@ -123,3 +124,8 @@ settings-shortcut-failed = 这个组合键注册失败，可能已被其他软�
 settings-language = 语言
 settings-language-auto = 跟随系统
 settings-version = 版本 { $version }
+dialog-route-title = { -brand }
+dialog-route-main = 平板的 USB 网络共享可能接管电脑上网
+dialog-route-prompt = 继续后需要管理员确认。之后电脑上网只走原来的网络。
+dialog-continue = 继续
+tray-menu-fix-route = 修复网络连接…

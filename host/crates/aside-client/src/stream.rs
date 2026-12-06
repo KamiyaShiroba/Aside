@@ -10,11 +10,17 @@
 //! new session process with new parameters) and on a reconnect after the network dropped.
 //!
 //! Losing the picture goes in stages: after 0.7 s the overlay says the network is unstable;
-//! after 10 s the control connection is reopened and the stream restarted ("reconnecting");
-//! 40 s after the last picture the stream gives up ("connection lost").
+//! after 3 s (or at once when the network path is gone) a new control connection takes the
+//! PC's session over with `resume` ("reconnecting"), trying every address the PC is known by;
+//! a new session starts only when the PC no longer has it. 40 s after the last picture the
+//! stream gives up ("connection lost").
+//!
+//! Path changes (design §6.1, M4.2): the PC sends its addresses (`hostAddrs`). When one of them
+//! is reachable over USB tethering and the stream runs over another network, the session moves
+//! to the cable with `resume` while the old connection still works.
 
 use std::collections::HashMap;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -75,6 +81,12 @@ pub struct StreamStats {
     /// No picture for 10 s: reopening the connection (up to 40 s after the last picture).
     pub reconnecting: bool,
     pub input_blocked: bool,
+    /// The connection runs over USB tethering (tablet interface or the PC says so).
+    pub usb: bool,
+    /// USB speed the PC reads for the tablet (480 / 5000 / 10000 Mbps; 0 unknown) and the
+    /// fastest the tablet supports.
+    pub usb_mbps: u32,
+    pub usb_capable_mbps: u32,
 }
 
 /// Shared between the decoder's output side and the stream.
@@ -130,6 +142,12 @@ struct Shared {
     /// Input goes out on its own socket to the session's input port (Moonlight keeps input off
     /// the video socket too; sharing it disturbed the video while the user was touching).
     input_udp: UdpSocket,
+    /// Resume token of the PC's session (from `started`).
+    resume_token: Mutex<String>,
+    /// The PC's addresses (`hostAddrs`).
+    host_addrs: Mutex<Vec<IpAddr>>,
+    /// No new attempt to move to a better path before this (after a failed one).
+    next_migrate: Mutex<Instant>,
 }
 
 impl Shared {
@@ -300,6 +318,9 @@ pub fn start(core: &'static Core, host_id: &str, req: StartRequest, decoder: Box
         seq: AtomicU32::new(1),
         udp: std::sync::OnceLock::new(),
         input_udp: UdpSocket::bind("0.0.0.0:0").expect("input socket"),
+        resume_token: Mutex::new(String::new()),
+        host_addrs: Mutex::new(Vec::new()),
+        next_migrate: Mutex::new(Instant::now()),
     });
     let (tx, rx) = mpsc::unbounded_channel();
     let host_id = host_id.to_string();
@@ -319,12 +340,17 @@ pub fn start(core: &'static Core, host_id: &str, req: StartRequest, decoder: Box
     Stream { shared, cmds: tx, input: Mutex::new(InputBatch::default()) }
 }
 
-/// No picture (not even heartbeats) for this long: reopen the connection.
-const RECONNECT_AFTER: Duration = Duration::from_secs(10);
+/// No picture (not even heartbeats) for this long: take the session over on a new connection.
+/// Cheap since M4.2 (the PC's session keeps running), so no need to wait long.
+const RECONNECT_AFTER: Duration = Duration::from_secs(3);
 /// No picture for this long: give up.
 const GIVE_UP_AFTER: Duration = Duration::from_secs(40);
 /// Pause between reconnect attempts.
-const RETRY_EVERY: Duration = Duration::from_secs(2);
+const RETRY_EVERY: Duration = Duration::from_millis(500);
+/// How often the network path is checked while streaming.
+const PATH_CHECK: Duration = Duration::from_millis(500);
+/// After a failed move to a better path, wait this long before trying again.
+const MIGRATE_BACKOFF: Duration = Duration::from_secs(5);
 
 /// An open control connection with a running session.
 struct Conn {
@@ -332,6 +358,8 @@ struct Conn {
     incoming: mpsc::UnboundedReceiver<Option<Msg>>,
     reader: tokio::task::JoinHandle<()>,
     addr: SocketAddr,
+    /// Our address on this connection (gone = the network path is gone).
+    local: Option<IpAddr>,
 }
 
 impl Drop for Conn {
@@ -344,6 +372,8 @@ impl Drop for Conn {
 enum Outcome {
     /// The user ended the stream.
     Stop,
+    /// A better path to the PC (USB tethering) is available at this address.
+    Migrate(IpAddr),
     /// The PC ended it (disconnect on the PC, error there).
     Ended,
     /// Network trouble: try to reconnect.
@@ -368,7 +398,7 @@ async fn open(core: &'static Core, host_id: &str, pinned: &PairedHost, req: &Sta
     if !welcome.paired {
         return Err(fail("unpairedByHost", "the PC no longer knows this tablet".into()));
     }
-    shared.stats.lock().unwrap().input_blocked = welcome.input_blocked;
+    let local = note_link(shared, &tls, addr, &welcome);
     write_msg(&mut tls, &Msg::Start(req.clone())).await?;
     // `started`; an untrusted device is first announced as `awaitingApproval` while the PC asks
     // its user (then the tablet says so, and waits longer).
@@ -394,6 +424,25 @@ async fn open(core: &'static Core, host_id: &str, pinned: &PairedHost, req: &Sta
             None => return Err(fail("failed", "the PC closed the connection".into())),
         }
     };
+    *shared.resume_token.lock().unwrap() = info.resume.clone();
+    Ok((make_conn(tls, addr, local), info))
+}
+
+/// Link facts for the overlay (USB or not, USB speed); returns our local address.
+fn note_link(shared: &Shared, tls: &aside_proto::v1::client::ControlStream, addr: SocketAddr, welcome: &aside_proto::v1::client::Welcome) -> Option<IpAddr> {
+    let local = tls.get_ref().0.local_addr().ok().map(|a| a.ip());
+    let iface = local.and_then(crate::net::iface_of);
+    let usb = welcome.usb.is_some() || iface.as_deref().is_some_and(crate::net::is_usb_iface);
+    log::info!("connected to {addr} from {} ({}), USB {:?}", local.map(|a| a.to_string()).unwrap_or_default(), iface.as_deref().unwrap_or("?"), welcome.usb);
+    let mut st = shared.stats.lock().unwrap();
+    st.input_blocked = welcome.input_blocked;
+    st.usb = usb;
+    st.usb_mbps = welcome.usb.map_or(0, |u| u.mbps);
+    st.usb_capable_mbps = welcome.usb.map_or(0, |u| u.capable_mbps);
+    local
+}
+
+fn make_conn(tls: aside_proto::v1::client::ControlStream, addr: SocketAddr, local: Option<IpAddr>) -> Conn {
     let (mut rd, wr) = tokio::io::split(tls);
     let (in_tx, incoming) = mpsc::unbounded_channel::<Option<Msg>>();
     let reader = tokio::spawn(async move {
@@ -405,7 +454,82 @@ async fn open(core: &'static Core, host_id: &str, pinned: &PairedHost, req: &Sta
             }
         }
     });
-    Ok((Conn { wr, incoming, reader, addr }, info))
+    Conn { wr, incoming, reader, addr, local }
+}
+
+/// Why a resume failed.
+enum ResumeError {
+    /// The PC has no such session any more: start a new one.
+    Gone,
+    /// No address answered.
+    Unreachable,
+}
+
+/// Takes the PC's session over on a new connection, trying `candidates` at the same time; the
+/// first to answer wins (design §6.1).
+async fn resume(core: &'static Core, pinned: &PairedHost, candidates: Vec<SocketAddr>, shared: &Arc<Shared>) -> std::result::Result<(Conn, StreamInfo), ResumeError> {
+    let token = shared.resume_token.lock().unwrap().clone();
+    if token.is_empty() {
+        return Err(ResumeError::Gone);
+    }
+    let mut tries = tokio::task::JoinSet::new();
+    for addr in candidates {
+        let (fp, token, shared) = (pinned.fingerprint.clone(), token.clone(), shared.clone());
+        tries.spawn(async move {
+            let attempt = async {
+                let (mut tls, welcome) = connect(addr, &fp, &core.identity, &core.hello).await.map_err(|e| (false, format!("{e:#}")))?;
+                if !welcome.paired {
+                    return Err((true, "not paired any more".to_string()));
+                }
+                write_msg(&mut tls, &Msg::Resume { token }).await.map_err(|e| (false, format!("{e:#}")))?;
+                match read_msg(&mut tls).await {
+                    Ok(Some(Msg::Resumed(info))) => {
+                        let local = note_link(&shared, &tls, addr, &welcome);
+                        Ok((make_conn(tls, addr, local), info))
+                    }
+                    Ok(Some(Msg::Error { code: ErrorCode::SessionGone, .. })) => Err((true, "session gone".to_string())),
+                    Ok(other) => Err((false, format!("unexpected reply {other:?}"))),
+                    Err(e) => Err((false, format!("{e:#}"))),
+                }
+            };
+            (addr, tokio::time::timeout(Duration::from_secs(4), attempt).await.unwrap_or_else(|_| Err((false, "timeout".to_string()))))
+        });
+    }
+    let mut gone = false;
+    while let Some(Ok((addr, r))) = tries.join_next().await {
+        match r {
+            Ok(x) => return Ok(x),
+            Err((g, e)) => {
+                log::info!("resume via {addr}: {e}");
+                gone |= g;
+            }
+        }
+    }
+    Err(if gone { ResumeError::Gone } else { ResumeError::Unreachable })
+}
+
+/// Every address the PC may be reached at, best first (USB tethering, the current one, the rest).
+fn candidates(core: &'static Core, host_id: &str, pinned: &PairedHost, shared: &Shared, current: SocketAddr) -> Vec<SocketAddr> {
+    let mut ips: Vec<IpAddr> = shared.host_addrs.lock().unwrap().clone();
+    if let Some((a, _, _)) = core.hosts.online(host_id) {
+        ips.push(a.ip());
+    }
+    ips.extend(pinned.addrs.iter().filter_map(|a| a.parse::<IpAddr>().ok()));
+    crate::net::order(&ips, Some(current.ip())).into_iter().map(|ip| SocketAddr::new(ip, current.port())).collect()
+}
+
+/// Points a UDP socket at `to`. Linux keeps the source address the first `connect` picked, so
+/// after a path change (USB unplugged) a plain `connect` fails with "network unreachable";
+/// dissolving the old association first lets the kernel pick a source on the new path.
+fn reconnect_udp(sock: &UdpSocket, to: SocketAddr) -> std::io::Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        use std::os::fd::AsRawFd;
+        let unspec = libc::sockaddr { sa_family: libc::AF_UNSPEC as libc::sa_family_t, sa_data: [0; 14] };
+        // Result ignored: fails harmlessly on a socket that isn't connected yet.
+        unsafe { libc::connect(sock.as_raw_fd(), &unspec, std::mem::size_of::<libc::sockaddr>() as libc::socklen_t) };
+    }
+    sock.connect(to)
 }
 
 /// Switches the stream to `info`'s key / epoch / port. `new_session`: a fresh session on the
@@ -417,10 +541,10 @@ fn apply_info(shared: &Shared, udp: &UdpSocket, host: SocketAddr, info: StreamIn
         .and_then(|k| k.try_into().ok())
         .context("bad session key")?;
     // Feedback goes to the session process's port (a new process may have a new one).
-    udp.connect(SocketAddr::new(host.ip(), info.udp_port))?;
+    reconnect_udp(udp, SocketAddr::new(host.ip(), info.udp_port))?;
     // Input to its own port (older hosts: the video port).
     let input_port = if info.input_port != 0 { info.input_port } else { info.udp_port };
-    shared.input_udp.connect(SocketAddr::new(host.ip(), input_port))?;
+    reconnect_udp(&shared.input_udp, SocketAddr::new(host.ip(), input_port))?;
     {
         let mut infos = shared.infos.lock().unwrap();
         if new_session {
@@ -476,19 +600,48 @@ async fn control(core: &'static Core, host_id: &str, mut req: StartRequest, deco
     };
 
     let result: Result<()> = 'session: loop {
+        let mut lost_path = false;
         match run_conn(&mut conn, &udp, &shared, &mut cmds).await {
             Ok(Outcome::Stop) => {
                 let _ = write_msg(&mut conn.wr, &Msg::Stop).await;
                 break Ok(());
             }
             Ok(Outcome::Ended) => break Ok(()),
+            Ok(Outcome::Migrate(ip)) => {
+                // Move to the better path while the current one still works.
+                let t = Instant::now();
+                log::info!("moving the session to {ip} (USB tethering)");
+                match resume(core, &pinned, vec![SocketAddr::new(ip, conn.addr.port())], &shared).await {
+                    Ok((c, info)) => {
+                        conn = c;
+                        if let Err(e) = apply_info(&shared, &udp, conn.addr, info, false) {
+                            // The new path isn't usable after all: the resume loop below finds one.
+                            log::warn!("moving to {ip}: {e:#}");
+                            lost_path = true;
+                        } else {
+                            send_feedback(&udp, &shared, media::KIND_KEEPALIVE);
+                                log::info!("session moved to {} in {} ms", conn.addr, t.elapsed().as_millis());
+                        }
+                    }
+                    Err(_) => {
+                        log::info!("could not move to {ip}; staying on {}", conn.addr);
+                        *shared.next_migrate.lock().unwrap() = Instant::now() + MIGRATE_BACKOFF;
+                    }
+                }
+                if !lost_path {
+                    continue 'session;
+                }
+            }
             Ok(Outcome::Lost) => {}
             Err(e) => break Err(e),
         }
-        // Network trouble: keep the picture's place and reopen the session until the picture
-        // has been gone for GIVE_UP_AFTER.
-        log::info!("no picture for {} s, reconnecting", shared.since_video().as_secs());
+        // Network trouble: take the PC's session over on a new connection (any address that
+        // answers), or start a new session if it is gone, until the picture has been gone for
+        // GIVE_UP_AFTER.
+        let lost_at = Instant::now();
+        log::info!("connection lost ({} ms without picture), resuming", shared.since_video().as_millis());
         shared.stats.lock().unwrap().reconnecting = true;
+        let mut session_gone = false;
         loop {
             if shared.stop.load(Ordering::Acquire) {
                 break 'session Ok(());
@@ -496,6 +649,32 @@ async fn control(core: &'static Core, host_id: &str, mut req: StartRequest, deco
             if shared.since_video() > GIVE_UP_AFTER {
                 set_state(&shared, "ended", Some("connectionLost"), Some("connection to the PC lost".into()));
                 break 'session Ok(());
+            }
+            if !session_gone {
+                let cands = candidates(core, host_id, &pinned, &shared, conn.addr);
+                match resume(core, &pinned, cands, &shared).await {
+                    Ok((c, info)) => {
+                        conn = c;
+                        if let Err(e) = apply_info(&shared, &udp, conn.addr, info, false) {
+                            // A path that half works (route not there yet): try again shortly.
+                            log::warn!("resumed via {} but can't use it: {e:#}", conn.addr);
+                            tokio::time::sleep(RETRY_EVERY).await;
+                            continue;
+                        }
+                        send_feedback(&udp, &shared, media::KIND_KEEPALIVE);
+                        log::info!("resumed via {} after {} ms", conn.addr, lost_at.elapsed().as_millis());
+                        shared.stats.lock().unwrap().reconnecting = false;
+                        continue 'session;
+                    }
+                    Err(ResumeError::Gone) => {
+                        log::info!("the PC's session is gone, starting a new one");
+                        session_gone = true;
+                    }
+                    Err(ResumeError::Unreachable) => {
+                        tokio::time::sleep(RETRY_EVERY).await;
+                        continue;
+                    }
+                }
             }
             match open(core, host_id, &pinned, &req, &shared, false).await {
                 Ok((c, info)) => {
@@ -540,6 +719,7 @@ async fn control(core: &'static Core, host_id: &str, mut req: StartRequest, deco
 /// is lost (connection closed, or no picture for RECONNECT_AFTER).
 async fn run_conn(conn: &mut Conn, udp: &UdpSocket, shared: &Shared, cmds: &mut mpsc::UnboundedReceiver<Msg>) -> Result<Outcome> {
     let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut last_path_check = Instant::now();
     loop {
         tokio::select! {
             _ = tick.tick() => {
@@ -548,6 +728,24 @@ async fn run_conn(conn: &mut Conn, udp: &UdpSocket, shared: &Shared, cmds: &mut 
                 }
                 if shared.since_video() > RECONNECT_AFTER {
                     return Ok(Outcome::Lost);
+                }
+                if last_path_check.elapsed() >= PATH_CHECK {
+                    last_path_check = Instant::now();
+                    // Our address went away (Wi-Fi off, cable out): the connection is dead even
+                    // if TCP doesn't know yet.
+                    if let Some(local) = conn.local {
+                        if crate::net::iface_of(local).is_none() {
+                            log::info!("local address {local} is gone");
+                            return Ok(Outcome::Lost);
+                        }
+                    }
+                    // The cable came up: move there.
+                    if !crate::net::on_usb(conn.addr.ip()) && Instant::now() >= *shared.next_migrate.lock().unwrap() {
+                        let addrs = shared.host_addrs.lock().unwrap().clone();
+                        if let Some(ip) = addrs.into_iter().find(|a| crate::net::on_usb(*a)) {
+                            return Ok(Outcome::Migrate(ip));
+                        }
+                    }
                 }
             }
             c = cmds.recv() => match c {
@@ -564,6 +762,10 @@ async fn run_conn(conn: &mut Conn, udp: &UdpSocket, shared: &Shared, cmds: &mut 
                     apply_info(shared, udp, conn.addr, info, false)?;
                 }
                 Some(Msg::Options { input_blocked: Some(b), .. }) => shared.stats.lock().unwrap().input_blocked = b,
+                Some(Msg::HostAddrs { addrs }) => {
+                    log::info!("PC addresses: {}", addrs.join(", "));
+                    *shared.host_addrs.lock().unwrap() = addrs.iter().filter_map(|a| a.parse().ok()).collect();
+                }
                 Some(Msg::Ime(s)) => {
                     if s.reset {
                         shared.ime_resets.fetch_add(1, Ordering::AcqRel);

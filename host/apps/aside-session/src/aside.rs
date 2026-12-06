@@ -127,6 +127,7 @@ fn start_video(
         epoch: pk.epoch,
         bit_depth: if params.ten_bit && params.codec == Codec::Hevc { 10 } else { 8 },
         full_range: params.full_range,
+        resume: String::new(),
     };
     // A new stream must open with a keyframe (the pipeline's first frame is one anyway).
     pipeline.request_idr();

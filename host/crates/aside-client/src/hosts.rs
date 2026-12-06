@@ -44,6 +44,8 @@ pub struct HostView {
     pub online: bool,
     /// Paired from this tablet's point of view (stored fingerprint).
     pub known: bool,
+    /// `addr` is reached over USB tethering (filled in when the list is read).
+    pub usb: bool,
 }
 
 #[derive(Default)]
@@ -55,6 +57,8 @@ pub struct Hosts {
 struct Inner {
     /// Keyed by mDNS full name.
     hosts: BTreeMap<String, HostView>,
+    /// Every address announced per host (refresh picks the best one that answers).
+    addrs: BTreeMap<String, Vec<std::net::IpAddr>>,
     /// Addresses already probed per host.
     tried: BTreeMap<String, std::collections::HashSet<std::net::IpAddr>>,
     /// Consecutive failed re-probes per host.
@@ -71,7 +75,7 @@ const OFFLINE_AFTER: u32 = 2;
 
 /// Keeps the browsing daemon alive; dropping it stops discovery.
 mod mdns_sd_handle {
-    pub struct Browser(pub aside_proto::v1::discovery::Daemon);
+    pub struct Browser(pub std::sync::Arc<aside_proto::v1::discovery::Browser>);
 }
 
 impl Hosts {
@@ -87,11 +91,13 @@ impl Hosts {
                 return;
             }
         };
-        inner.browser = Some(mdns_sd_handle::Browser(daemon));
+        let daemon = std::sync::Arc::new(daemon);
+        inner.browser = Some(mdns_sd_handle::Browser(daemon.clone()));
         inner.generation += 1;
         let generation = inner.generation;
         log::info!("discovery started");
         core.runtime.spawn(refresh_loop(core, generation));
+        core.runtime.spawn(requery_loop(core, generation, daemon));
         std::thread::Builder::new()
             .name("aside-hosts".into())
             .spawn(move || {
@@ -102,6 +108,7 @@ impl Hosts {
                             log::info!("host gone: {key}");
                             let mut inner = core.hosts.inner.lock().unwrap();
                             inner.hosts.remove(&key);
+                            inner.addrs.remove(&key);
                             inner.tried.remove(&key);
                             inner.misses.remove(&key);
                         }
@@ -115,10 +122,11 @@ impl Hosts {
     pub fn stop(&self) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(b) = inner.browser.take() {
-            let _ = b.0.shutdown();
+            b.0.shutdown();
             log::info!("discovery stopped");
         }
         inner.hosts.clear();
+        inner.addrs.clear();
         inner.tried.clear();
         inner.misses.clear();
         inner.generation += 1;
@@ -130,6 +138,9 @@ impl Hosts {
         // Unpaired hosts that stopped answering just disappear; paired ones show as offline.
         let mut list: Vec<HostView> = Vec::new();
         for h in inner.hosts.values().filter(|h| h.online || h.known) {
+            let mut h = h.clone();
+            h.usb = h.online && h.addr.parse().is_ok_and(crate::net::on_usb);
+            let h = &h;
             // Same PC under two keys (shouldn't happen, but never show it twice): keep the online one.
             match list.iter_mut().find(|x| x.id == h.id) {
                 Some(x) if !x.online && h.online => *x = h.clone(),
@@ -156,6 +167,7 @@ impl Hosts {
                 error: None,
                 online: false,
                 known: true,
+                usb: false,
             });
         }
         serde_json::to_string(&list).unwrap_or_else(|_| "[]".into())
@@ -208,6 +220,7 @@ impl Hosts {
             error: None,
             online: true,
             known: core.paired.get(&f.id).is_some(),
+            usb: false,
         };
         // Paired hosts must present the certificate recorded at pairing, whatever mDNS says.
         let pinned = core.paired.get(&f.id).map(|p| p.fingerprint);
@@ -226,8 +239,19 @@ impl Hosts {
             }
             let fresh: Vec<_> = f.addrs.iter().copied().filter(|a| !seen.contains(a)).collect();
             seen.extend(fresh.iter().copied());
+            let all = inner.addrs.entry(f.key.clone()).or_default();
+            if !same_host {
+                all.clear();
+            }
+            for a in &fresh {
+                if !all.contains(a) {
+                    all.push(*a);
+                }
+            }
             let ready = inner.hosts.get(&f.key).is_some_and(|h| h.status == Status::Ready);
-            if same_host && (fresh.is_empty() || ready) {
+            // Already reachable: only a new USB-tethering address is worth a probe (switch to the
+            // cable once tethering comes up).
+            if same_host && (fresh.is_empty() || (ready && !fresh.iter().any(|a| crate::net::on_usb(*a)))) {
                 return;
             }
             if !same_host || inner.hosts.get(&f.key).map(|h| h.status == Status::Failed).unwrap_or(true) {
@@ -254,9 +278,9 @@ impl Hosts {
         }
         core.runtime.spawn(async move {
             let mut last_err = None;
-            // IPv4 first: the host listens on IPv4, and LAN / USB tethering use it.
-            // IPv6 only when the host announced no IPv4 at all (it currently listens on IPv4).
-            let mut addrs = new_addrs;
+            // USB tethering first, then IPv4 (the host listens on IPv4). IPv6 only when the host
+            // announced no IPv4 at all.
+            let mut addrs = crate::net::order(&new_addrs, None);
             if f.addrs.iter().any(|a| a.is_ipv4()) {
                 addrs.retain(|a| a.is_ipv4());
             }
@@ -271,6 +295,10 @@ impl Hosts {
                             core.paired.seen(&w.host_id, &w.host_name, &ip.to_string(), f.port);
                         }
                         core.hosts.update(&f.key, |h| {
+                            // A Wi-Fi probe finishing after the USB one: keep the cable.
+                            if h.status == Status::Ready && h.addr.parse().is_ok_and(crate::net::on_usb) && !crate::net::on_usb(*ip) {
+                                return;
+                            }
                             h.status = Status::Ready;
                             h.addr = ip.to_string();
                             h.name = w.host_name.clone();
@@ -310,6 +338,46 @@ impl Hosts {
     }
 }
 
+/// How often the network is asked again for PCs when nothing changed.
+const REQUERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Asks the network for PCs again when our addresses change (Wi-Fi joined, USB tethering on)
+/// and every REQUERY, so a PC shows up on a new path within about a second.
+async fn requery_loop(core: &'static Core, generation: u64, browser: std::sync::Arc<aside_proto::v1::discovery::Browser>) {
+    let mut last = local_ips();
+    let mut last_query = std::time::Instant::now();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        if core.hosts.inner.lock().unwrap().generation != generation {
+            return;
+        }
+        let now = local_ips();
+        let changed = now != last;
+        if changed || last_query.elapsed() >= REQUERY {
+            if changed {
+                log::info!("local addresses changed, asking for PCs again");
+                // The new interface may need a moment before multicast goes out on it.
+                let b = browser.clone();
+                core.runtime.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                    let _ = b.requery();
+                });
+            }
+            if let Err(e) = browser.requery() {
+                log::warn!("mDNS requery failed: {e:#}");
+            }
+            last = now;
+            last_query = std::time::Instant::now();
+        }
+    }
+}
+
+fn local_ips() -> Vec<std::net::IpAddr> {
+    let mut v: Vec<std::net::IpAddr> = if_addrs::get_if_addrs().unwrap_or_default().into_iter().filter(|i| !i.is_loopback()).map(|i| i.ip()).collect();
+    v.sort();
+    v
+}
+
 /// Re-probes every listed host so the list follows reality: pairing revoked on the PC, PC quit
 /// (also covered by the mDNS goodbye), PC back. Runs until discovery stops.
 async fn refresh_loop(core: &'static Core, generation: u64) {
@@ -330,7 +398,7 @@ pub fn refresh_now(core: &'static Core) {
 
 /// One pass over the hosts. Returns false once discovery has stopped or restarted.
 async fn refresh_once(core: &'static Core, generation: u64, offline_too: bool) -> bool {
-    let targets: Vec<(String, SocketAddr, String, String)> = {
+    let targets: Vec<(String, Vec<SocketAddr>, String, String)> = {
         let inner = core.hosts.inner.lock().unwrap();
         if inner.generation != generation {
             return false;
@@ -340,9 +408,15 @@ async fn refresh_once(core: &'static Core, generation: u64, offline_too: bool) -
             .iter()
             .filter(|(_, h)| h.status != Status::Probing && h.error.as_deref() != Some("certificateChanged") && h.proto == aside_proto::v1::PROTO)
             .filter_map(|(k, h)| {
-                let addr = SocketAddr::new(h.addr.parse().ok()?, h.port);
+                // The cable when tethering is up, else the address that worked, else the others.
+                let current: Option<std::net::IpAddr> = h.addr.parse().ok();
+                let known = inner.addrs.get(k).cloned().unwrap_or_default();
+                let addrs: Vec<SocketAddr> = crate::net::order(&known, current).into_iter().map(|ip| SocketAddr::new(ip, h.port)).collect();
+                if addrs.is_empty() {
+                    return None;
+                }
                 let fp = core.paired.get(&h.id).map(|p| p.fingerprint).unwrap_or_else(|| h.fingerprint.clone());
-                Some((k.clone(), addr, fp, h.id.clone()))
+                Some((k.clone(), addrs, fp, h.id.clone()))
             })
             .collect();
         if offline_too {
@@ -352,17 +426,24 @@ async fn refresh_once(core: &'static Core, generation: u64, offline_too: bool) -
                     continue;
                 }
                 if let Some(addr) = p.addrs.iter().find_map(|a| a.parse().ok()) {
-                    t.push((format!("paired:{}", p.id), SocketAddr::new(addr, p.port), p.fingerprint.clone(), p.id.clone()));
+                    t.push((format!("paired:{}", p.id), vec![SocketAddr::new(addr, p.port)], p.fingerprint.clone(), p.id.clone()));
                 }
             }
         }
         t
     };
     let mut probes = tokio::task::JoinSet::new();
-    for (key, addr, fp, id) in targets {
+    for (key, addrs, fp, id) in targets {
         probes.spawn(async move {
-            let r = probe(addr, &fp, &core.identity, &core.hello).await;
-            (key, addr, fp, id, r)
+            let mut last = None;
+            for addr in addrs {
+                match probe(addr, &fp, &core.identity, &core.hello).await {
+                    Ok(w) => return (key, addr, fp, id, Ok(w)),
+                    Err(e) => last = Some((addr, e)),
+                }
+            }
+            let (addr, e) = last.expect("at least one address");
+            (key, addr, fp, id, Err(e))
         });
     }
     while let Some(Ok((key, addr, fp, id, r))) = probes.join_next().await {
@@ -396,9 +477,14 @@ async fn refresh_once(core: &'static Core, generation: u64, offline_too: bool) -
                     error: None,
                     online: false,
                     known,
+                    usb: false,
                 });
                 if !h.online || h.paired != w.paired {
                     log::info!("{}: online, paired {}", w.host_name, w.paired);
+                }
+                if h.addr != addr.ip().to_string() {
+                    log::info!("{}: now via {} ({})", w.host_name, addr.ip(), if crate::net::on_usb(addr.ip()) { "USB" } else { "network" });
+                    h.addr = addr.ip().to_string();
                 }
                 h.online = true;
                 h.status = Status::Ready;

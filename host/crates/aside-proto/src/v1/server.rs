@@ -12,7 +12,7 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::net::TcpListener;
 
 use super::frame::{read_msg, write_msg};
-use super::msg::{ErrorCode, Msg, StartRequest};
+use super::msg::{ErrorCode, Msg, StartRequest, StreamInfo};
 use super::pairing::{confirm, macs_equal, Pake, PairingWindow};
 use super::{fingerprint, PROTO};
 
@@ -29,6 +29,10 @@ pub trait HostInfo: Send + Sync + 'static {
     }
     /// SHA-256 fingerprint (hex) of the host certificate.
     fn fingerprint(&self) -> String;
+    /// The peer reaches us over USB tethering (design §7.2); None for LAN / unknown.
+    fn usb_link(&self, _peer: SocketAddr) -> Option<super::msg::UsbInfo> {
+        None
+    }
     /// The open "add device" window, if any (docs/protocol-v1.md §4).
     fn pairing(&self) -> &std::sync::Mutex<Option<PairingWindow>>;
     /// Stores a newly paired client; returns whether it is trusted.
@@ -42,7 +46,21 @@ pub trait HostInfo: Send + Sync + 'static {
     fn start_session(&self, _req: SessionRequest, _out: UnboundedSender<Msg>) -> StartFuture {
         Box::pin(async { Err((ErrorCode::Busy, "streaming is not supported by this host".to_string())) })
     }
+    /// A paired client takes over its running session from a new connection (`resume`).
+    fn resume_session(&self, _req: ResumeRequest, _out: UnboundedSender<Msg>) -> ResumeFuture {
+        Box::pin(async { Err((ErrorCode::SessionGone, "no session to resume".to_string())) })
+    }
 }
+
+/// A `resume` from a paired client.
+pub struct ResumeRequest {
+    pub cert: Vec<u8>,
+    pub device_name: String,
+    pub peer: SocketAddr,
+    pub token: String,
+}
+
+pub type ResumeFuture = std::pin::Pin<Box<dyn std::future::Future<Output = std::result::Result<(Box<dyn SessionLink>, StreamInfo), (ErrorCode, String)>> + Send>>;
 
 /// A `start` from a paired client.
 pub struct SessionRequest {
@@ -106,7 +124,7 @@ async fn handle(acceptor: tokio_rustls::TlsAcceptor, stream: tokio::net::TcpStre
     }
     let (paired, trusted) = info.client_status(&cert);
     tracing::info!("hello from {device_name} ({peer}, app {app}, id {}…): paired {paired}", &device_id.chars().take(8).collect::<String>());
-    let welcome = Msg::Welcome { proto: PROTO, host: info.version(), host_id: info.host_id(), host_name: info.host_name(), paired, trusted, input_blocked: info.input_blocked(&cert), caps: vec![] };
+    let welcome = Msg::Welcome { proto: PROTO, host: info.version(), host_id: info.host_id(), host_name: info.host_name(), paired, trusted, input_blocked: info.input_blocked(&cert), usb: info.usb_link(peer), caps: vec![] };
     write_msg(&mut tls, &welcome).await?;
     let client_fp = fingerprint(&cert);
     let host_fp = info.fingerprint();
@@ -174,6 +192,27 @@ async fn handle(acceptor: tokio_rustls::TlsAcceptor, stream: tokio::net::TcpStre
                 }
                 write_msg(&mut tls, &Msg::Unpaired).await?;
                 break;
+            }
+            Msg::Resume { token } => {
+                let (paired, _) = info.client_status(&cert);
+                if !paired {
+                    write_msg(&mut tls, &Msg::Error { code: ErrorCode::NotPaired, message: "pair this device first".into() }).await?;
+                    break;
+                }
+                let (out_tx, out_rx) = mpsc::unbounded_channel();
+                let req = ResumeRequest { cert: cert.clone(), device_name: device_name.clone(), peer, token };
+                match info.resume_session(req, out_tx).await {
+                    Ok((link, stream)) => {
+                        tracing::info!("{device_name} ({peer}) resumed its session");
+                        write_msg(&mut tls, &Msg::Resumed(stream)).await?;
+                        return relay(tls, link, out_rx, &device_name).await;
+                    }
+                    Err((code, message)) => {
+                        tracing::info!("{device_name} ({peer}): resume refused ({code:?}: {message})");
+                        write_msg(&mut tls, &Msg::Error { code, message }).await?;
+                        break;
+                    }
+                }
             }
             Msg::Start(request) => {
                 let (paired, trusted) = info.client_status(&cert);

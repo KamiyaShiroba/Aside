@@ -31,7 +31,19 @@ data class StreamStats(
     val stalled: Boolean = false,
     val reconnecting: Boolean = false,
     val inputBlocked: Boolean = false,
-)
+    /** Over USB tethering; the USB speed the PC reads (Mbps, 0 unknown) and the tablet's best. */
+    val usb: Boolean = false,
+    val usbMbps: Int = 0,
+    val usbCapableMbps: Int = 0,
+) {
+    /** "USB 2.0 · 480 Mbps", "USB 3 · 5 Gbps", or "USB". */
+    val usbLabel: String get() = when {
+        usbMbps >= 1000 -> "USB 3 · ${usbMbps / 1000} Gbps"
+        usbMbps == 480 -> "USB 2.0 · 480 Mbps"
+        usbMbps > 0 -> "USB · $usbMbps Mbps"
+        else -> "USB"
+    }
+}
 
 fun parseStreamStats(json: String): StreamStats = runCatching {
     val o = JSONObject(json)
@@ -58,6 +70,9 @@ fun parseStreamStats(json: String): StreamStats = runCatching {
         stalled = o.optBoolean("stalled"),
         reconnecting = o.optBoolean("reconnecting"),
         inputBlocked = o.optBoolean("inputBlocked"),
+        usb = o.optBoolean("usb"),
+        usbMbps = o.optInt("usbMbps"),
+        usbCapableMbps = o.optInt("usbCapableMbps"),
     )
 }.getOrDefault(StreamStats())
 

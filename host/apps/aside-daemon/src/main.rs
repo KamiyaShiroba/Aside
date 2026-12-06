@@ -6,18 +6,25 @@
 //! started from one.
 #![windows_subsystem = "windows"]
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use anyhow::Result;
 use aside_proto::clients::ClientStore;
-use aside_proto::http::{serve_http, serve_https, Handler};
 use aside_proto::identity::{data_dir, Identity};
-use aside_proto::nvhttp::{HostConfig, NvHttp, RTSP_PORT, SCM_H264, SCM_HEVC};
-use aside_proto::rtsp::{serve_pings, serve_rtsp, RtspServer, StreamState, AUDIO_PORT};
+use aside_proto::nvhttp::{HostConfig, NvHttp, SCM_H264, SCM_HEVC};
+use aside_proto::rtsp::StreamState;
 use rsa::pkcs8::EncodePrivateKey;
-use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
+// Moonlight compatibility (cargo feature `gamestream-compat`).
+#[cfg(feature = "gamestream-compat")]
+use {
+    aside_proto::http::{serve_http, serve_https, Handler},
+    aside_proto::nvhttp::RTSP_PORT,
+    aside_proto::rtsp::{serve_pings, serve_rtsp, RtspServer, AUDIO_PORT},
+    std::net::SocketAddr,
+    tokio::net::{TcpListener, UdpSocket},
+};
 
 mod api;
 mod v1host;
@@ -25,6 +32,7 @@ mod desktop;
 mod sessions;
 mod strings;
 mod tray;
+mod usblink;
 mod vdd;
 
 use sessions::ManagerCmd;
@@ -148,6 +156,7 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
     let codecs = SCM_H264 | SCM_HEVC;
     let cfg = HostConfig { hostname: hostname.clone(), http_port: 47989, https_port: 47984, codec_support: codecs };
     let (nv, mut pin_rx) = NvHttp::new(cfg, identity.clone(), clients.clone());
+    #[cfg(feature = "gamestream-compat")]
     let handler: Handler = {
         let nv = nv.clone();
         Arc::new(move |req| Box::pin(nv.clone().handle(req)))
@@ -157,19 +166,17 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
     let bind: IpAddr = std::env::var("ASIDE_BIND").ok().and_then(|s| s.parse().ok()).unwrap_or([0, 0, 0, 0].into());
     let key_der = identity.key.to_pkcs8_der()?.as_bytes().to_vec();
     // Moonlight compatibility layer (GameStream: `_nvstream` advertisement, HTTP/HTTPS pairing
-    // and launch, RTSP): a developer switch since M3.7, off unless ASIDE_MOONLIGHT=1. The Aside
-    // app uses its own protocol (docs/protocol-v1.md).
-    let moonlight = std::env::var("ASIDE_MOONLIGHT").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let mut listeners = Vec::new();
-    let mut _mdns = None;
-    if moonlight {
-        tracing::info!("Moonlight compatibility on (ASIDE_MOONLIGHT=1)");
-        if std::env::var_os("ASIDE_NO_MDNS").is_none() {
-            _mdns = Some(aside_proto::mdns::advertise(&hostname, 47989)?);
-        }
+    // and launch, RTSP): only in developer builds with the cargo feature `gamestream-compat`
+    // (design §5.1). The Aside app uses its own protocol (docs/protocol-v1.md).
+    #[allow(unused_mut)]
+    let mut listeners: Vec<tokio::task::JoinHandle<Result<()>>> = Vec::new();
+    #[cfg(feature = "gamestream-compat")]
+    let _mdns = {
+        tracing::info!("Moonlight compatibility on (built with gamestream-compat)");
         listeners.push(tokio::spawn(serve_http(SocketAddr::new(bind, 47989), handler.clone())));
         listeners.push(tokio::spawn(serve_https(SocketAddr::new(bind, 47984), identity.cert_der.clone(), key_der.clone(), handler)));
-    }
+        if std::env::var_os("ASIDE_NO_MDNS").is_none() { Some(aside_proto::mdns::advertise(&hostname, 47989)?) } else { None }
+    };
 
     // Aside protocol v1 (docs/protocol-v1.md): control port + `_aside._tcp` advertisement.
     let v1_listener = aside_proto::v1::server::bind(bind, aside_proto::v1::DEFAULT_PORT).await?;
@@ -187,11 +194,49 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
 
     // RTSP handshake. Audio pings are just absorbed (audio is off by default).
     let state = Arc::new(StreamState::default());
-    if moonlight {
+    #[cfg(feature = "gamestream-compat")]
+    {
         let rtsp_srv = Arc::new(RtspServer { launch: nv.stream.clone(), state: state.clone(), codec_support: codecs });
         listeners.push(tokio::spawn(serve_rtsp(TcpListener::bind(SocketAddr::new(bind, RTSP_PORT)).await?, rtsp_srv)));
         let audio_sock = Arc::new(UdpSocket::bind(SocketAddr::new(bind, AUDIO_PORT)).await?);
         tokio::spawn(serve_pings(audio_sock, nv.stream.clone(), state.clone(), false));
+    }
+
+    // The PC's addresses, for the tablet to switch paths quickly (M4.2): checked every second.
+    {
+        let mgr = mgr_tx.clone();
+        tokio::spawn(async move {
+            let mut last: Vec<String> = Vec::new();
+            loop {
+                let now = tokio::task::spawn_blocking(host_addrs).await.unwrap_or_default();
+                if now != last {
+                    tracing::info!("PC addresses: {}", now.join(", "));
+                    let _ = mgr.send(ManagerCmd::HostAddrs(now.clone()));
+                    last = now;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        });
+    }
+
+    // USB tethering must not take the PC's internet (M4.1): watch the default routes.
+    {
+        let tray = tray.clone();
+        tokio::spawn(async move {
+            let mut last = None;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let now = tokio::task::spawn_blocking(usblink::route_issue).await.ok().flatten();
+                if now != last {
+                    match now {
+                        Some(i) => tracing::warn!("USB tethering adapter (interface {i}) competes for the default route"),
+                        None => tracing::info!("default route: no competing tethering adapter"),
+                    }
+                    tray.send(tray::TrayCmd::RouteFix(now));
+                    last = now;
+                }
+            }
+        });
     }
 
     // Starts / stops aside-session processes.
@@ -290,4 +335,19 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
     }
     tray.send(TrayCmd::Quit);
     Ok(())
+}
+
+/// IPv4 addresses a tablet could reach this PC on: no loopback, link-local or the 198.18/15
+/// range proxies use for their virtual adapters.
+fn host_addrs() -> Vec<String> {
+    let mut v: Vec<String> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|i| match i.ip() {
+            IpAddr::V4(a) if !a.is_loopback() && !a.is_link_local() && !(a.octets()[0] == 198 && (a.octets()[1] & 0xFE) == 18) => Some(a.to_string()),
+            _ => None,
+        })
+        .collect();
+    v.sort();
+    v
 }

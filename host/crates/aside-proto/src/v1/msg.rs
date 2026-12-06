@@ -30,6 +30,9 @@ pub enum Msg {
         /// switch is then locked on.
         #[serde(default)]
         input_blocked: bool,
+        /// This connection reaches the PC through USB tethering (design §7.2).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usb: Option<UsbInfo>,
         #[serde(default)]
         caps: Vec<String>,
     },
@@ -51,6 +54,15 @@ pub enum Msg {
     Start(StartRequest),
     /// Host -> client: the session is running.
     Started(StreamInfo),
+    /// Client -> host (after `welcome`, instead of `start`): take over the running session
+    /// whose `started` carried this token, over this new connection (network path changed;
+    /// design §6.1). The host answers `resumed`, or `error: sessionGone`.
+    Resume { token: String },
+    /// Host -> client: the session continues on this connection; same key and epoch.
+    Resumed(StreamInfo),
+    /// Host -> client: the PC's addresses (sent at start and when they change), so the tablet
+    /// can move the session to a better path without waiting for discovery.
+    HostAddrs { addrs: Vec<String> },
     /// Client -> host: change stream parameters mid-session (§5.4); missing fields stay.
     Stream(StreamChange),
     /// Host -> client: this device isn't trusted; the PC is asking its user to allow the
@@ -88,6 +100,16 @@ pub enum Msg {
     Ended { reason: String },
     /// Either side; the sender closes the connection afterwards.
     Error { code: ErrorCode, message: String },
+}
+
+/// A connection over USB tethering, as the PC sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsbInfo {
+    /// Speed the tablet's USB device runs at (480 = USB 2.0, 5000 / 10000 = USB 3.x); 0 unknown.
+    pub mbps: u32,
+    /// Fastest speed the device supports (faster than `mbps`: the cable or PC port holds it back).
+    pub capable_mbps: u32,
 }
 
 /// The PC's cursor image (protocol §5.4 `cursor`).
@@ -135,6 +157,8 @@ pub enum ErrorCode {
     /// The user refused the connection on the PC.
     Denied,
     UnsupportedCodec,
+    /// `resume`: no session with that token (ended, or the PC restarted).
+    SessionGone,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -183,6 +207,10 @@ pub struct StreamInfo {
     pub bit_depth: u8,
     #[serde(default)]
     pub full_range: bool,
+    /// Resume token (only in `started`; send it in `resume` to take the session over from
+    /// another connection). Secret: travels over TLS only.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resume: String,
 }
 
 fn eight() -> u8 {

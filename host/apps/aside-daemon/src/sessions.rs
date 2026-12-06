@@ -6,12 +6,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use aside_proto::clients::ClientStore;
 use aside_proto::ipc::{AsideStart, InputOptions, SessionCmd, SessionEvent, SessionSpec, SessionStart};
-use aside_proto::v1::msg::{ErrorCode, Msg, StartRequest, StreamChange};
+use aside_proto::v1::msg::{ErrorCode, Msg, StartRequest, StreamChange, StreamInfo};
 use aside_proto::settings::SettingsStore;
 use aside_proto::rtsp::StreamState;
 use aside_proto::session::SharedSession;
@@ -40,8 +40,20 @@ pub enum ManagerCmd {
     },
     /// A control message from that client (stream change, options, stop).
     AsideMsg { id: u64, msg: Msg },
-    /// Its control connection closed.
+    /// Its control connection closed. The session waits LINGER for a `resume`.
     AsideClosed { id: u64 },
+    /// A client takes over its session from a new control connection (design §6.1).
+    ResumeAside {
+        id: u64,
+        cert: Vec<u8>,
+        token: String,
+        /// The tablet's address on the new path.
+        client_ip: IpAddr,
+        out: mpsc::UnboundedSender<Msg>,
+        reply: tokio::sync::oneshot::Sender<std::result::Result<StreamInfo, ErrorCode>>,
+    },
+    /// The PC's addresses changed (sent to the tablet, which may move to a better path).
+    HostAddrs(Vec<String>),
     Shutdown,
 }
 
@@ -55,7 +67,17 @@ struct AsideLink {
     client: SocketAddr,
     request: StartRequest,
     epoch: u16,
+    /// Resume token (in `started`); a new connection presenting it takes the session over.
+    token: String,
+    /// Latest parameters sent to the tablet (answer to `resume`).
+    info: Option<StreamInfo>,
+    /// The control connection is gone since then; the session waits LINGER for a `resume`.
+    lost_at: Option<Instant>,
 }
+
+/// How long a session outlives its control connection, waiting for the tablet to come back
+/// on the same or another network path (design §6.1).
+const LINGER: Duration = Duration::from_secs(30);
 
 struct Running {
     /// Identifies this process's events (a replaced process's late "ended" must be ignored).
@@ -258,6 +280,8 @@ pub async fn run(
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<(u64, String, SessionEvent)>();
     let mut status = Status { tray, state: TrayState::default() };
     let mut running: Option<Running> = None;
+    // The PC's addresses, pushed to the tablet (HostAddrs).
+    let mut host_addrs: Vec<String> = Vec::new();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     loop {
         tokio::select! {
@@ -290,7 +314,8 @@ pub async fn run(
                     }
                     let mut input = input_options(&settings, &clients, Some(&cert));
                     input.view_only = request.view_only;
-                    let link = AsideLink { id, out: out.clone(), client, request, epoch: 1 };
+                    let token = hex::encode(rand::random::<[u8; 16]>());
+                    let link = AsideLink { id, out: out.clone(), client, request, epoch: 1, token, info: None, lost_at: None };
                     match spawn_aside(bind, link, input, device.clone(), cert, ev_tx.clone()).await {
                         Ok(r) => running = Some(r),
                         Err(e) => {
@@ -337,12 +362,36 @@ pub async fn run(
                     continue;
                 }
                 Some(ManagerCmd::AsideClosed { id }) => {
-                    if running.as_ref().is_some_and(|r| r.is_aside(id)) {
-                        tracing::info!("control connection closed, stopping the session");
-                        let r = running.take().unwrap();
-                        let dev = r.device.clone();
-                        stop(r).await;
-                        status.set(|s| s.connected.retain(|d| d != &dev));
+                    if let Some(a) = running.as_mut().filter(|r| r.is_aside(id)).and_then(|r| r.aside.as_mut()) {
+                        tracing::info!("control connection closed; keeping the session {} s for the tablet to resume", LINGER.as_secs());
+                        a.lost_at = Some(Instant::now());
+                    }
+                    continue;
+                }
+                Some(ManagerCmd::ResumeAside { id, cert, token, client_ip, out, reply }) => {
+                    let ok = running.as_mut().filter(|r| r.cert.as_deref() == Some(&cert[..])).and_then(|r| r.aside.as_mut()).filter(|a| !token.is_empty() && a.token == token);
+                    match ok.and_then(|a| a.info.clone().map(|i| (a, i))) {
+                        Some((a, mut info)) => {
+                            let gap = a.lost_at.map(|t| format!("{} ms after the old connection closed", t.elapsed().as_millis())).unwrap_or_else(|| "old connection still open".into());
+                            tracing::info!("session resumed from {client_ip} ({gap})");
+                            a.id = id;
+                            a.out = out.clone();
+                            a.client = SocketAddr::new(client_ip, a.client.port());
+                            a.lost_at = None;
+                            info.resume = a.token.clone();
+                            let _ = reply.send(Ok(info));
+                            let _ = out.send(Msg::HostAddrs { addrs: host_addrs.clone() });
+                        }
+                        None => {
+                            let _ = reply.send(Err(ErrorCode::SessionGone));
+                        }
+                    }
+                    continue;
+                }
+                Some(ManagerCmd::HostAddrs(addrs)) => {
+                    host_addrs = addrs;
+                    if let Some(a) = running.as_ref().and_then(|r| r.aside.as_ref()).filter(|a| a.lost_at.is_none()) {
+                        let _ = a.out.send(Msg::HostAddrs { addrs: host_addrs.clone() });
                     }
                     continue;
                 }
@@ -382,22 +431,27 @@ pub async fn run(
                         SessionEvent::ControlConnected { peer } => {
                             tracing::info!("session: control connected ({peer})");
                             status.set(|s| { s.error = None; if !s.connected.contains(&device) { s.connected.push(device.clone()); } });
-                            status.notify(&s::s("notify-connected"), &device);
+                            status.notify(&s::s("notify-connected"), &s::t("notify-connected-body", &[("device", device.as_str().into())]));
                         }
                         SessionEvent::Streaming { description } => tracing::info!("session: streaming {description}"),
                         SessionEvent::AsideStarted(info) => {
                             tracing::info!("session: aside stream {}x{}@{} {} (epoch {})", info.width, info.height, info.fps, info.codec, info.epoch);
-                            if let Some(a) = running.as_ref().and_then(|r| r.aside.as_ref()) {
+                            if let Some(a) = running.as_mut().and_then(|r| r.aside.as_mut()) {
+                                let mut info = info;
+                                info.resume = a.token.clone();
+                                a.info = Some(info.clone());
                                 if info.epoch <= 1 {
                                     let _ = a.out.send(Msg::Started(info));
-                                    status.notify(&s::s("notify-connected"), &device);
+                                    let _ = a.out.send(Msg::HostAddrs { addrs: host_addrs.clone() });
+                                    status.notify(&s::s("notify-connected"), &s::t("notify-connected-body", &[("device", device.as_str().into())]));
                                 } else {
                                     let _ = a.out.send(Msg::StreamChanged(info));
                                 }
                             }
                         }
                         SessionEvent::AsideStreamChanged(info) => {
-                            if let Some(a) = running.as_ref().and_then(|r| r.aside.as_ref()) {
+                            if let Some(a) = running.as_mut().and_then(|r| r.aside.as_mut()) {
+                                a.info = Some(StreamInfo { resume: a.token.clone(), ..info.clone() });
                                 let _ = a.out.send(Msg::StreamChanged(info));
                             }
                         }
@@ -440,6 +494,16 @@ pub async fn run(
                 continue;
             }
             _ = tick.tick() => {}
+        }
+
+        // The tablet did not come back in time.
+        if running.as_ref().and_then(|r| r.aside.as_ref()).and_then(|a| a.lost_at).is_some_and(|t| t.elapsed() > LINGER) {
+            let r = running.take().unwrap();
+            tracing::info!("{} did not resume within {} s, stopping the session", r.device, LINGER.as_secs());
+            let dev = r.device.clone();
+            stop(r).await;
+            status.set(|s| s.connected.retain(|d| d != &dev));
+            status.notify(&s::s("notify-disconnected"), &dev);
         }
 
         // Reap a session that ended on its own (client disconnected, error, crash).
