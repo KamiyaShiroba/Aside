@@ -18,6 +18,15 @@ pub const SHARD_SIZE: usize = 1368;
 pub const MAX_FEC_BLOCKS: usize = 4;
 pub const FEC_PERCENT: u32 = 20;
 pub const MIN_PARITY: usize = 2;
+/// Bytes on the wire per byte of video: 20 % FEC parity (rounded up, at least 2 per block) and
+/// 40 bytes of header and tag per 1368-byte shard. The bitrate the user sets is the wire rate,
+/// FEC included, so what the tablet receives never exceeds it; the encoder gets the rest (M4.3).
+pub const WIRE_OVERHEAD: f32 = 1.25;
+
+/// Encoder bitrate for a wire bitrate (see `WIRE_OVERHEAD`).
+pub fn encoder_kbps(wire_kbps: u32) -> u32 {
+    (wire_kbps as f32 / WIRE_OVERHEAD) as u32
+}
 
 pub const KIND_VIDEO: u8 = 1;
 pub const KIND_HEARTBEAT: u8 = 2;
@@ -25,6 +34,9 @@ pub const KIND_HEARTBEAT: u8 = 2;
 /// Sent from the video socket, so it waits in the same queues as the video: the round trip
 /// shows queueing on the way to the tablet (M4.3).
 pub const KIND_PONG: u8 = 3;
+/// Host -> client: startup probe filler (M4.3). `frame` = index, `frameLen` = how many in the
+/// burst, `shard` = burst rate in Mbps; the body is padding.
+pub const KIND_PROBE: u8 = 4;
 pub const KIND_KEEPALIVE: u8 = 0x10;
 pub const KIND_IDR_REQUEST: u8 = 0x11;
 /// Lost frames: continue from a long-term reference at or before `last_good` (or a keyframe).
@@ -260,6 +272,15 @@ pub fn pong(cipher: &Cipher, epoch: u16, seq: u32, echo: u32) -> Vec<u8> {
     p
 }
 
+/// One packet of the startup probe burst (`KIND_PROBE`), `size` bytes on the wire.
+pub fn probe(cipher: &Cipher, epoch: u16, index: u32, count: u32, mbps: u16, size: usize) -> Vec<u8> {
+    let h = VideoHeader { kind: KIND_PROBE, frame: index, frame_len: count, shard: mbps, epoch, ..Default::default() };
+    let mut p = vec![0u8; size.saturating_sub(16).max(VIDEO_HEADER)];
+    h.write(&mut p);
+    cipher.seal(video_nonce(index, 0xFD, 0xFFFF), &mut p, VIDEO_HEADER);
+    p
+}
+
 /// A complete access unit, ready for the decoder.
 #[derive(Debug)]
 pub struct Frame {
@@ -281,6 +302,8 @@ pub enum Event {
     Heartbeat { frame: u32, epoch: u16 },
     /// Answer to our ping: the timestamp we sent.
     Pong { echo: u32 },
+    /// Startup probe packet `index` of `count`, sent at `mbps`; `len` bytes received.
+    Probe { index: u32, count: u32, mbps: u16, len: usize },
 }
 
 struct Block {
@@ -354,6 +377,14 @@ impl Reassembler {
                 return None;
             }
             return Some(Event::Pong { echo: h.frame_len });
+        }
+        if h.kind == KIND_PROBE {
+            let len = buf.len();
+            if self.cipher.open(video_nonce(h.frame, 0xFD, 0xFFFF), buf, VIDEO_HEADER).is_none() {
+                self.stats.bad += 1;
+                return None;
+            }
+            return Some(Event::Probe { index: h.frame, count: h.frame_len, mbps: h.shard, len });
         }
         if h.kind != KIND_VIDEO {
             self.stats.bad += 1;
@@ -615,6 +646,9 @@ mod tests {
         assert!(matches!(r.push(&mut hb), Some(Event::Heartbeat { frame: 1, epoch: 3 })));
         let mut po = pong(&c, 3, 5, 777);
         assert!(matches!(r.push(&mut po), Some(Event::Pong { echo: 777 })));
+        let mut pr = probe(&c, 3, 4, 10, 200, 1200);
+        assert_eq!(pr.len(), 1200);
+        assert!(matches!(r.push(&mut pr), Some(Event::Probe { index: 4, count: 10, mbps: 200, len: 1200 })));
         let mut fb = feedback(&c, KIND_RECOVER, 7, 1234);
         assert_eq!(parse_feedback(&c, &mut fb), Some(Feedback { kind: KIND_RECOVER, seq: 7, last_good: 1234, body: 1234u32.to_le_bytes().to_vec() }));
         let ev = crate::input::encode(&crate::input::InputEvent::Button { button: 1, down: true });

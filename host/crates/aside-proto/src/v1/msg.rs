@@ -182,6 +182,10 @@ pub struct StartRequest {
     /// display orientation); None = leave it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orientation: Option<u32>,
+    /// Probe the path first (M4.3): before the video, the session sends a 0.4 s burst at this
+    /// rate (kbps); the tablet measures what arrives and picks a starting bitrate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_kbps: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -240,12 +244,24 @@ pub struct StreamChange {
     /// What the tablet received at the time, kbps (with `reason`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measured_kbps: Option<u32>,
+    /// Alone: send a probe burst at this rate now, alongside the video (M4.3 recovery: is there
+    /// room to go back up?).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_kbps: Option<u32>,
+    /// With `probe_kbps`: how long the burst lasts, ms (default 400).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_ms: Option<u32>,
 }
 
 impl StreamChange {
     /// Only the bitrate changes: the running encoder takes it, no new session process.
     pub fn bitrate_only(&self) -> bool {
         self.bitrate_kbps.is_some() && self.width.is_none() && self.height.is_none() && self.fps.is_none() && self.ten_bit.is_none() && self.orientation.is_none()
+    }
+
+    /// Only a probe request: the running session sends the burst.
+    pub fn probe_only(&self) -> bool {
+        self.probe_kbps.is_some() && self.bitrate_kbps.is_none() && self.width.is_none() && self.height.is_none() && self.fps.is_none() && self.ten_bit.is_none() && self.orientation.is_none()
     }
 }
 
@@ -260,7 +276,7 @@ mod tests {
         assert_eq!(s, r#"{"t":"hello","proto":1,"app":"0.1.0","deviceId":"d","deviceName":"Pad","caps":[]}"#);
         let e: Msg = serde_json::from_str(r#"{"t":"error","code":"protoUnsupported","message":"x"}"#).unwrap();
         assert_eq!(e, Msg::Error { code: ErrorCode::ProtoUnsupported, message: "x".into() });
-        let st = Msg::Start(StartRequest { width: 3200, height: 2136, fps: 120, bitrate_kbps: 60000, codecs: vec!["hevc".into()], udp_port: 5000, view_only: false, ten_bit: false, orientation: None });
+        let st = Msg::Start(StartRequest { width: 3200, height: 2136, fps: 120, bitrate_kbps: 60000, codecs: vec!["hevc".into()], udp_port: 5000, view_only: false, ten_bit: false, orientation: None, probe_kbps: None });
         let s = serde_json::to_string(&st).unwrap();
         assert!(s.starts_with(r#"{"t":"start","width":3200"#), "{s}");
         assert_eq!(serde_json::from_str::<Msg>(&s).unwrap(), st);

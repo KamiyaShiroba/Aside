@@ -227,8 +227,15 @@
     <string name="bitrate_adaptive_on">Lowers the bitrate when the network gets worse, and raises it again when it recovers.</string>
     <string name="bitrate_adaptive_off">The bitrate stays as set. The picture may stutter when the network gets worse.</string>
     <string name="bitrate_reduced">Now %1$d Mbps. It goes back up when the network recovers.</string>
-    <string name="adapt_loss">Packet loss rose. Bitrate lowered to %1$d Mbps.</string>
-    <string name="adapt_delay">Network delay rose. Bitrate lowered to %1$d Mbps.</string>
+    <string name="adapt_cause_loss">Packet loss rose</string>
+    <string name="adapt_cause_delay">Network delay rose</string>
+    <string name="adapt_cause_probe">Not enough bandwidth</string>
+    <string name="adapt_bitrate">%1$s. Bitrate lowered to %2$d Mbps.</string>
+    <string name="adapt_fps">%1$s. Frame rate lowered to %2$d fps.</string>
+    <string name="adapt_resolution">%1$s. Resolution lowered to %2$d%%.</string>
+    <string name="display_design">Design mode</string>
+    <string name="display_design_hint">Higher bitrate and 10-bit colour. When the network falls short, frame rate goes first to keep detail.</string>
+    <string name="design_insufficient">The picture can\'t guarantee accurate colour and detail right now.</string>
     <string name="net_rtt">Round trip</string>
     <string name="quality_good">Connection good</string>
     <string name="quality_reduced">Bitrate lowered</string>

@@ -21,9 +21,12 @@ tray-menu-quit = Quit { -brand }
 ## Notifications
 notify-connected = Second screen connected
 notify-connected-body = { $device } is streaming
-notify-bitrate-lowered = Bitrate lowered
-notify-bitrate-loss = Packet loss rose on { $device }. Bitrate is now { $mbps } Mbps.
-notify-bitrate-delay = Network delay rose on { $device }. Bitrate is now { $mbps } Mbps.
+notify-adapt-title = Picture quality lowered
+adapt-cause-loss = Packet loss rose
+adapt-cause-delay = Network delay rose
+notify-adapt-bitrate = { $cause } on { $device }. Bitrate is now { $value } Mbps.
+notify-adapt-fps = { $cause } on { $device }. Frame rate is now { $value } fps.
+notify-adapt-resolution = { $cause } on { $device }. Resolution is now { $value }.
 notify-disconnected = Tablet disconnected
 notify-session-failed = Couldn't start streaming
 notify-mode-added = Virtual display resolution added

@@ -100,6 +100,12 @@ pub struct StreamStats {
     /// `adapt_reason` is loss | delay.
     pub adapt_serial: u32,
     pub adapt_reason: Option<String>,
+    /// What the last step down changed (bitrate | fps | resolution) and its new value (Mbps,
+    /// fps, or % of the chosen resolution).
+    pub adapt_kind: Option<String>,
+    pub adapt_value: u32,
+    /// Design mode: frame rate goes first.
+    pub design: bool,
 }
 
 /// Shared between the decoder's output side and the stream.
@@ -201,6 +207,10 @@ impl Stream {
     }
 
     pub fn change(&self, c: StreamChange) {
+        if c.fps.is_some() || c.width.is_some() || c.height.is_some() {
+            // The user's frame rate / resolution: the new top rung.
+            self.shared.adapt.lock().unwrap().set_base(c.fps, c.width, c.height);
+        }
         if let Some(kbps) = c.bitrate_kbps {
             // The user's bitrate: the new ceiling for adaptation.
             self.shared.adapt.lock().unwrap().set_target(kbps);
@@ -213,20 +223,29 @@ impl Stream {
 
     /// Bitrate adaptation on / off ("lock parameters"). Off goes back to the user's bitrate.
     pub fn set_adaptive(&self, on: bool) {
-        let target = {
+        let back = {
             let mut a = self.shared.adapt.lock().unwrap();
             a.enabled = on;
-            (!on && a.current != a.target).then(|| {
-                a.current = a.target;
-                a.target
-            })
+            if on { None } else { a.restore() }
         };
         let mut s = self.shared.stats.lock().unwrap();
         s.adaptive = on;
-        if let Some(kbps) = target {
-            s.bitrate_kbps = kbps;
-            let _ = self.cmds.send(Msg::Stream(StreamChange { bitrate_kbps: Some(kbps), ..Default::default() }));
+        if let Some(p) = back {
+            s.bitrate_kbps = p.kbps;
+            let _ = self.cmds.send(Msg::Stream(StreamChange {
+                bitrate_kbps: Some(p.kbps),
+                fps: p.fps,
+                width: p.size.map(|s| s.0),
+                height: p.size.map(|s| s.1),
+                ..Default::default()
+            }));
         }
+    }
+
+    /// Design mode (design §8.1): adaptation gives up frame rate before bitrate.
+    pub fn set_design(&self, on: bool) {
+        self.shared.adapt.lock().unwrap().design = on;
+        self.shared.stats.lock().unwrap().design = on;
     }
 
     /// Queues one input event; `flush_input` sends the batch. Every packet the tablet sends
@@ -370,7 +389,7 @@ pub fn start(core: &'static Core, host_id: &str, req: StartRequest, decoder: Box
         resume_token: Mutex::new(String::new()),
         host_addrs: Mutex::new(Vec::new()),
         next_migrate: Mutex::new(Instant::now()),
-        adapt: Mutex::new(crate::adapt::Adapt::new(req.bitrate_kbps)),
+        adapt: Mutex::new(crate::adapt::Adapt::new(req.bitrate_kbps, req.fps, req.width, req.height)),
         datagrams: AtomicU64::new(0),
         net_lost: AtomicU64::new(0),
     });
@@ -451,7 +470,17 @@ async fn open(core: &'static Core, host_id: &str, pinned: &PairedHost, req: &Sta
         return Err(fail("unpairedByHost", "the PC no longer knows this tablet".into()));
     }
     let local = note_link(shared, &tls, addr, &welcome);
-    write_msg(&mut tls, &Msg::Start(req.clone())).await?;
+    // Probe the path before the first frame (M4.3): a burst a bit above the bitrate.
+    let mut req = req.clone();
+    {
+        let mut a = shared.adapt.lock().unwrap();
+        req.bitrate_kbps = a.current;
+        req.probe_kbps = a.enabled.then(|| (a.target as u64 * 13 / 10).clamp(50_000, 400_000) as u32);
+        if req.probe_kbps.is_some() {
+            a.expect_startup_probe();
+        }
+    }
+    write_msg(&mut tls, &Msg::Start(req)).await?;
     // `started`; an untrusted device is first announced as `awaitingApproval` while the PC asks
     // its user (then the tablet says so, and waits longer).
     let mut wait = Duration::from_secs(if first { 20 } else { 10 });
@@ -619,6 +648,16 @@ fn apply_info(shared: &Shared, udp: &UdpSocket, host: SocketAddr, info: StreamIn
     Ok(())
 }
 
+/// Startup probe packets received so far.
+struct ProbeMeter {
+    first: Instant,
+    last: Instant,
+    n: u32,
+    bytes: u64,
+    count: u32,
+    mbps: u16,
+}
+
 /// Keep-alive that asks the PC for a pong carrying `now` (ms since the stream started).
 fn send_ping(udp: &UdpSocket, shared: &Shared) {
     let k = shared.keying.lock().unwrap();
@@ -777,8 +816,8 @@ async fn control(core: &'static Core, host_id: &str, mut req: StartRequest, deco
     result
 }
 
-/// Once a second: feed the adaptation and publish what it decided. Returns the bitrate change
-/// to send, if any.
+/// Once a second: feed the adaptation and publish what it decided. Returns the change to send,
+/// if any.
 fn adapt_tick(shared: &Shared) -> Option<StreamChange> {
     let (recv_kbps, repaired) = {
         let s = shared.stats.lock().unwrap();
@@ -789,13 +828,28 @@ fn adapt_tick(shared: &Shared) -> Option<StreamChange> {
     s.quality = tick.quality.code().into();
     s.rtt_ms = tick.rtt_ms;
     s.queue_ms = tick.queue_ms;
-    let (kbps, why) = tick.change?;
-    s.bitrate_kbps = kbps;
-    if let Some(r) = why {
+    if let Some(p) = tick.probe_kbps {
+        return Some(StreamChange { probe_kbps: Some(p), probe_ms: Some(tick.probe_ms), ..Default::default() });
+    }
+    let c = tick.change?;
+    if let Some(k) = c.kbps {
+        s.bitrate_kbps = k;
+    }
+    if let Some(r) = c.reason {
         s.adapt_serial = s.adapt_serial.wrapping_add(1);
         s.adapt_reason = Some(r.code().into());
+        s.adapt_kind = Some(c.kind.code().into());
+        s.adapt_value = c.value;
     }
-    Some(StreamChange { bitrate_kbps: Some(kbps), reason: why.map(|r| r.code().into()), measured_kbps: why.map(|_| recv_kbps), ..Default::default() })
+    Some(StreamChange {
+        bitrate_kbps: c.kbps,
+        fps: c.fps,
+        width: c.size.map(|s| s.0),
+        height: c.size.map(|s| s.1),
+        reason: c.reason.map(|r| r.code().into()),
+        measured_kbps: c.reason.map(|_| recv_kbps),
+        ..Default::default()
+    })
 }
 
 /// Runs one control connection until the user stops, the PC ends the session, or the network
@@ -957,6 +1011,8 @@ fn receive(udp: UdpSocket, decoder: Box<dyn Decoder>, shared: Arc<Shared>) {
     let (mut win, mut frames, mut bytes, mut host_lat, mut lat_n) = (Instant::now(), 0u32, 0u64, 0u64, 0u32);
     let mut idle = false;
     let mut keepalives = 0u32;
+    // Startup probe being received (once per stream: later bursts aren't expected).
+    let mut probe: Option<ProbeMeter> = None;
 
     while !shared.stop.load(Ordering::Acquire) {
         let v = shared.keying_version.load(Ordering::Acquire);
@@ -1026,6 +1082,15 @@ fn receive(udp: UdpSocket, decoder: Box<dyn Decoder>, shared: Arc<Shared>) {
                             }
                         }
                     }
+                    Some(Event::Probe { index, count, mbps, len }) => {
+                        shared.saw_video();
+                        let now = Instant::now();
+                        let p = probe.get_or_insert(ProbeMeter { first: now, last: now, n: 0, bytes: 0, count, mbps });
+                        p.last = now;
+                        p.n += 1;
+                        p.bytes += len as u64;
+                        let _ = index;
+                    }
                     Some(Event::Pong { echo }) => {
                         let rtt = (shared.t0.elapsed().as_millis() as u32).wrapping_sub(echo);
                         if rtt < 10_000 {
@@ -1045,6 +1110,15 @@ fn receive(udp: UdpSocket, decoder: Box<dyn Decoder>, shared: Arc<Shared>) {
                 log::debug!("video recv: {e}");
                 std::thread::sleep(Duration::from_millis(20));
             }
+        }
+        // Probe over (all of it in, or nothing more for 200 ms): what got through?
+        if let Some(p) = probe.as_ref().filter(|p| p.n >= p.count || p.last.elapsed() >= Duration::from_millis(200)) {
+            let span = p.last.duration_since(p.first).as_secs_f32();
+            // Rate from the packets after the first (the first marks the start).
+            let recv_kbps = if span > 0.05 { ((p.bytes as f32 * (p.n - 1) as f32 / p.n as f32) * 8.0 / span / 1000.0) as u32 } else { p.mbps as u32 * 1000 };
+            let loss = 1.0 - p.n as f32 / p.count.max(1) as f32;
+            shared.adapt.lock().unwrap().probe(p.mbps as u32 * 1000, recv_kbps, loss);
+            probe = None;
         }
         if last_keepalive.elapsed() >= KEEPALIVE {
             // Every PING_EVERY-th keep-alive is a ping (round trip for adaptation).

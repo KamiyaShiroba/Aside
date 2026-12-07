@@ -92,7 +92,8 @@ fn plan(req: &StartRequest, monitor: Option<&str>) -> Result<(VideoParams, &'sta
         width: even(vw as f64 * scale),
         height: even(vh as f64 * scale),
         fps,
-        bitrate_kbps: req.bitrate_kbps,
+        // The set bitrate includes FEC (protocol §5.5): the encoder gets the rest.
+        bitrate_kbps: media::encoder_kbps(req.bitrate_kbps),
         codec,
         full_range: false,
         ten_bit: req.ten_bit,
@@ -116,12 +117,12 @@ fn start_video(
     let pipeline = VideoPipeline::start(params.clone(), move |f| {
         let _ = tx.send(f);
     })?;
-    tracing::info!("aside stream (epoch {}): {}; pacing {} Mbps", pk.epoch, pipeline.description, std::env::var("ASIDE_PACE_MBPS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or_else(|| pace_for(params.bitrate_kbps)));
+    tracing::info!("aside stream (epoch {}): {}; pacing {} Mbps", pk.epoch, pipeline.description, std::env::var("ASIDE_PACE_MBPS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or_else(|| pace_for(req.bitrate_kbps)));
     let info = StreamInfo {
         width: params.width,
         height: params.height,
         fps: params.fps,
-        bitrate_kbps: params.bitrate_kbps,
+        bitrate_kbps: req.bitrate_kbps,
         codec: codec.into(),
         udp_port: port,
         input_port,
@@ -142,7 +143,7 @@ fn start_video(
     // High bitrates need a faster pace than that: 1.5x the stream rate (room for FEC), up to
     // 1 Gbit/s. Not more: 2.5x (500 Mbit/s bursts at 200 Mbit/s) brought the burst loss back.
     let fixed_pace: Option<f64> = std::env::var("ASIDE_PACE_MBPS").ok().and_then(|v| v.parse().ok());
-    let kbps = Arc::new(std::sync::atomic::AtomicU32::new(params.bitrate_kbps));
+    let kbps = Arc::new(std::sync::atomic::AtomicU32::new(req.bitrate_kbps));
     let sender_kbps = kbps.clone();
     let sender = std::thread::Builder::new().name("aside-video-send".into()).spawn(move || {
         let s = socket2::SockRef::from(&*sock);
@@ -230,6 +231,20 @@ fn start_video(
         }
     })?;
     Ok(Video { pipeline, sender, info, kbps })
+}
+
+/// Probe burst (M4.3): `ms` of padding packets at `kbps` to the tablet, which measures what
+/// gets through.
+fn send_probe(sock: &UdpSocket, to: SocketAddr, cipher: &Cipher, epoch: u16, kbps: u32, ms: u32) {
+    let mbps = (kbps / 1000).clamp(10, 1000);
+    const SIZE: usize = 1200;
+    let ms = ms.clamp(10, 400) as usize;
+    let count = (mbps as usize * 1000 / 8 * ms / SIZE).max(20) as u32;
+    let pkts: Vec<Vec<u8>> = (0..count).map(|i| media::probe(cipher, epoch, i, count, mbps as u16, SIZE)).collect();
+    let t = Instant::now();
+    let s = socket2::SockRef::from(sock);
+    let sent = crate::stream::send_paced(&s, &socket2::SockAddr::from(to), &pkts, mbps as f64);
+    tracing::info!("probe: {count} packets, {} KB at {mbps} Mbps in {} ms", sent / 1024, t.elapsed().as_millis());
 }
 
 /// An input datagram: drop duplicates (critical batches arrive twice), split the batch of
@@ -325,6 +340,10 @@ pub async fn run(
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     // Nonce counter for pongs (one key per process).
     let mut pong_seq = 0u32;
+    // Startup probe (M4.3): asked for in the request; runs once, before the first frame.
+    let mut probe_pending = req.probe_kbps.filter(|k| *k > 0);
+    let mut probing = false;
+    let (probe_done_tx, mut probe_done_rx) = mpsc::unbounded_channel::<()>();
 
     loop {
         tokio::select! {
@@ -337,13 +356,26 @@ pub async fn run(
             // Bitrate changes go to the running encoder (M4.3); other stream changes start a new
             // session process (see the daemon).
             Some(c) = changes.recv() => {
+                // Recovery probe (M4.3): a burst alongside the video, to the tablet.
+                if let (true, Some(kbps), Some(v), Some(to)) = (c.probe_only(), c.probe_kbps, video.as_ref(), *dest.lock().unwrap()) {
+                    let ms = c.probe_ms.unwrap_or(400);
+                    if !probing {
+                        let (sock, cipher, epoch) = (sock.clone(), cipher.clone(), v.info.epoch);
+                        std::thread::spawn(move || send_probe(&sock, to, &cipher, epoch, kbps, ms));
+                    }
+                }
                 if let (true, Some(kbps), Some(v)) = (c.bitrate_only(), c.bitrate_kbps, video.as_mut()) {
                     tracing::info!("bitrate {} -> {kbps} kbps{}", v.info.bitrate_kbps, c.reason.as_deref().map(|r| format!(" (tablet: {r})")).unwrap_or_default());
-                    v.pipeline.set_bitrate(kbps);
+                    v.pipeline.set_bitrate(media::encoder_kbps(kbps));
                     v.kbps.store(kbps, std::sync::atomic::Ordering::Relaxed);
                     v.info.bitrate_kbps = kbps;
                     emit(SessionEvent::AsideBitrate { kbps });
                 }
+            }
+            Some(()) = probe_done_rx.recv() => {
+                probing = false;
+                tracing::info!("sending video to the tablet after the probe");
+                if let Some(v) = &video { v.pipeline.request_idr(); }
             }
             Some(c) = cursor_rx.recv() => emit(SessionEvent::Cursor(c)),
             Some(s) = ime_rx.recv() => emit(SessionEvent::Ime(s)),
@@ -372,6 +404,20 @@ pub async fn run(
                 // (that sent every other frame to the tablet's input socket, 2026-12-03).
                 if fb.kind == media::KIND_INPUT {
                     deliver_input(&mut seen_input, &input.tx, fb);
+                    continue;
+                }
+                if probing {
+                    continue;
+                }
+                if let (Some(kbps), Some(v)) = (probe_pending.take(), &video) {
+                    // Burst first, video after: the tablet measures what gets through.
+                    probing = true;
+                    let (sock, dest, cipher, epoch, done) = (sock.clone(), dest.clone(), cipher.clone(), v.info.epoch, probe_done_tx.clone());
+                    std::thread::spawn(move || {
+                        send_probe(&sock, from, &cipher, epoch, kbps, 400);
+                        *dest.lock().unwrap() = Some(from);
+                        let _ = done.send(());
+                    });
                     continue;
                 }
                 let mut d = dest.lock().unwrap();

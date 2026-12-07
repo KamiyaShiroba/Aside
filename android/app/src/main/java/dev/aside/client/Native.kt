@@ -76,6 +76,8 @@ object Native {
     external fun streamViewOnly(on: Boolean)
     /** Bitrate adaptation on / off (M4.3). */
     external fun streamAdaptive(on: Boolean)
+    /** Design mode (M4.3): adaptation gives up frame rate first. */
+    external fun streamDesign(on: Boolean)
     /** Trackpad / mouse modes: leave the PC's cursor out of the picture (the tablet draws its own). */
     external fun streamHideCursor(on: Boolean)
     /** Bumped whenever the PC's cursor changes. */

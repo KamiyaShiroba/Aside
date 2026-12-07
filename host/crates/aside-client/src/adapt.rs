@@ -1,5 +1,6 @@
-//! Bitrate adaptation (design §7.4, M4.3). The tablet sees what arrives, so it decides; the
-//! PC's running encoder takes the new bitrate (`stream` with only `bitrateKbps`).
+//! Adaptation (design §7.4, M4.3). The tablet sees what arrives, so it decides; the PC applies
+//! it: bitrate on the running encoder (`stream` with only `bitrateKbps`), frame rate and
+//! resolution with a new session process (~0.5 s).
 //!
 //! Signals, once a second:
 //! - loss: shards FEC had to rebuild, and frames lost outright;
@@ -7,32 +8,69 @@
 //!   last 30 s. A link that can't keep up queues before it drops (USB 2.0 at 150 Mbps queued
 //!   300 ms with no loss), so this catches it first.
 //!
-//! Two bad seconds out of three lower the bitrate to 70 % (or below what actually arrived).
-//! It goes back up 25 % at a time after `up_wait` without trouble; a step up that brings
-//! trouble back doubles `up_wait` (up to 2 min), so the bitrate doesn't saw up and down.
+//! Two bad seconds out of three take one step down the ladder:
+//! - default: bitrate (to 70 %, down to a floor) -> frame rate (60, 30) -> resolution (75 %, 50 %);
+//!   each frame-rate or resolution step lowers the bitrate floor, so the bitrate can follow;
+//! - design mode (§8.1): frame rate first, with the bitrate cut in proportion so every frame
+//!   keeps its bits -> bitrate -> resolution.
+//!
+//! Going down, a congested link (queue over 100 ms) is taken to carry what arrived, so the
+//! bitrate drops there in one step (never below a quarter of what it was).
+//!
+//! Going back up is measured, not guessed: after 5 s without trouble the tablet asks the PC for
+//! a probe burst alongside the video, sized for the missing headroom. If it all gets through,
+//! everything goes back to the user's settings in one step; if part of it does, the bitrate
+//! goes up to what the path carries. A failed probe waits longer before the next one (5, 10,
+//! 20, 30 s), and trouble within 20 s of going back up does the same, so the stream doesn't
+//! saw up and down. A still picture can't fool it: the probe tests the path, not the video.
+//!
+//! Startup probe: before the first frame the PC sends a short burst at a known rate; if less
+//! gets through, the stream starts at 70 % of what arrived instead of the user's bitrate.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-/// Never lower than this (kbps), unless the user's own setting is lower.
+/// Bitrate floor (kbps) at full frame rate and resolution; each lower rung takes 60 % of it.
 const MIN_KBPS: u32 = 8_000;
+const MIN_KBPS_ABS: u32 = 2_000;
 /// Fraction of the bitrate kept when stepping down.
 const DOWN: f32 = 0.7;
-/// Factor when stepping back up.
-const UP: f32 = 1.25;
+
 /// Queueing above the baseline round trip that counts as a bad second (ms).
 const QUEUE_BAD_MS: f32 = 30.0;
 /// Rebuilt shards per received datagram that count as a bad second.
 const LOSS_BAD: f32 = 0.03;
-const UP_WAIT_MIN: Duration = Duration::from_secs(10);
-const UP_WAIT_MAX: Duration = Duration::from_secs(120);
+/// Clean time before probing for room to go back up, and the wait between probes (doubling
+/// after each one that found no room).
+const PROBE_WAIT_MIN: Duration = Duration::from_secs(5);
+const PROBE_WAIT_MAX: Duration = Duration::from_secs(30);
+/// Queueing that means the link is saturated: what arrives is what it carries (ms).
+const SATURATED_MS: f32 = 100.0;
 /// Round-trip baseline window.
 const BASE_WINDOW: Duration = Duration::from_secs(30);
+/// Resolution rungs (% of the user's choice); a rung is skipped below this width.
+const RES_STEPS: [u32; 3] = [100, 75, 50];
+const MIN_WIDTH: u32 = 960;
+/// Share of a measured link the stream may fill. All rates here are wire rates, FEC included:
+/// the PC's encoder gets the set bitrate minus FEC (protocol §5.5), so at full motion the
+/// stream arrives at about the set bitrate.
+const HEADROOM: f32 = 0.9;
+/// Recovery probe length: the burst may add about this much queueing if there is no room.
+const PROBE_QUEUE: Duration = Duration::from_millis(300);
+const PROBE_MS_MIN: u32 = 20;
+const PROBE_MS_MAX: u32 = 400;
+
+/// Highest bitrate a link that carried `wire_kbps` sustains at full motion.
+fn fits(wire_kbps: u32) -> u32 {
+    round(wire_kbps as f32 * HEADROOM)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     Loss,
     Delay,
+    /// The startup probe found less bandwidth than the bitrate needs.
+    Probe,
 }
 
 impl Reason {
@@ -40,6 +78,7 @@ impl Reason {
         match self {
             Reason::Loss => "loss",
             Reason::Delay => "delay",
+            Reason::Probe => "probe",
         }
     }
 }
@@ -48,7 +87,7 @@ impl Reason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quality {
     Good,
-    /// Running below the user's bitrate (lowered, not yet back up).
+    /// Running below the user's settings (lowered, not yet back up).
     Reduced,
     /// Loss or queueing in the last few seconds.
     Poor,
@@ -64,10 +103,51 @@ impl Quality {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Knob {
+    Bitrate,
+    Fps,
+    Res,
+}
+
+/// What changed in one step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Bitrate,
+    Fps,
+    Resolution,
+}
+
+impl Kind {
+    pub fn code(self) -> &'static str {
+        match self {
+            Kind::Bitrate => "bitrate",
+            Kind::Fps => "fps",
+            Kind::Resolution => "resolution",
+        }
+    }
+}
+
+/// A step to send to the PC. `None` fields stay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub kbps: Option<u32>,
+    pub fps: Option<u32>,
+    pub size: Option<(u32, u32)>,
+    /// Why it went down; None when going back up.
+    pub reason: Option<Reason>,
+    pub kind: Kind,
+    /// For the notices: new Mbps, fps, or resolution %.
+    pub value: u32,
+}
+
 /// What a tick decided.
 pub struct Tick {
-    /// New bitrate to ask for, and why (None = going back up).
-    pub change: Option<(u32, Option<Reason>)>,
+    pub change: Option<Change>,
+    /// Ask the PC for a probe burst at this rate (kbps).
+    pub probe_kbps: Option<u32>,
+    /// How long the burst lasts (ms).
+    pub probe_ms: u32,
     pub quality: Quality,
     pub rtt_ms: f32,
     pub queue_ms: f32,
@@ -76,10 +156,18 @@ pub struct Tick {
 pub struct Adapt {
     /// Adaptation on (off = "lock parameters").
     pub enabled: bool,
+    /// Design mode: give up frame rate before bitrate.
+    pub design: bool,
     /// The user's bitrate: the ceiling.
     pub target: u32,
     /// What the PC encodes at now.
     pub current: u32,
+    /// The user's frame rate and resolution cap.
+    base_fps: u32,
+    base_w: u32,
+    base_h: u32,
+    fps_step: usize,
+    res_step: usize,
     rtt_min: f32,
     rtt_sum: f32,
     rtt_n: u32,
@@ -87,19 +175,36 @@ pub struct Adapt {
     last: Option<(u64, u64, u64)>,
     bad: VecDeque<Option<Reason>>,
     last_change: Instant,
+    /// The last change started a new session process (wait longer before judging).
+    last_structural: bool,
     last_up: Option<Instant>,
-    up_wait: Duration,
+    probe_wait: Duration,
+    next_probe: Instant,
+    /// A recovery probe was asked for at this time; its result is due.
+    awaiting: Option<Instant>,
+    /// The next probe result is the startup probe's.
+    startup_probe: bool,
     good_since: Instant,
     poor_until: Option<Instant>,
+    /// Decided outside the tick (probe result); sent with the next tick.
+    pending: Option<Change>,
+    /// What arrived over the last second (wire kbps): the video the probe goes on top of.
+    last_recv: u32,
 }
 
 impl Adapt {
-    pub fn new(target: u32) -> Self {
+    pub fn new(target: u32, fps: u32, width: u32, height: u32) -> Self {
         let now = Instant::now();
         Self {
             enabled: true,
+            design: false,
             target,
             current: target,
+            base_fps: fps,
+            base_w: width,
+            base_h: height,
+            fps_step: 0,
+            res_step: 0,
             rtt_min: f32::MAX,
             rtt_sum: 0.0,
             rtt_n: 0,
@@ -107,10 +212,16 @@ impl Adapt {
             last: None,
             bad: VecDeque::new(),
             last_change: now,
+            last_structural: false,
             last_up: None,
-            up_wait: UP_WAIT_MIN,
+            probe_wait: PROBE_WAIT_MIN,
+            next_probe: now,
+            awaiting: None,
+            startup_probe: true,
             good_since: now,
             poor_until: None,
+            pending: None,
+            last_recv: 0,
         }
     }
 
@@ -125,9 +236,25 @@ impl Adapt {
     pub fn set_target(&mut self, kbps: u32) {
         self.target = kbps;
         self.current = kbps;
-        self.up_wait = UP_WAIT_MIN;
+        self.reset_steps();
+    }
+
+    /// The user picked a frame rate / resolution: the new top rung, steps start over.
+    pub fn set_base(&mut self, fps: Option<u32>, width: Option<u32>, height: Option<u32>) {
+        if let Some(f) = fps { self.base_fps = f; }
+        if let Some(w) = width { self.base_w = w; }
+        if let Some(h) = height { self.base_h = h; }
+        self.fps_step = 0;
+        self.res_step = 0;
+        self.reset_steps();
+    }
+
+    fn reset_steps(&mut self) {
+        self.probe_wait = PROBE_WAIT_MIN;
+        self.awaiting = None;
         self.last_change = Instant::now();
         self.bad.clear();
+        self.pending = None;
     }
 
     /// The PC's bitrate as reported (started / resumed / streamChanged).
@@ -135,10 +262,197 @@ impl Adapt {
         self.current = kbps;
     }
 
+    /// Adaptation switched off: back to the user's settings (the change to send, if any).
+    pub fn restore(&mut self) -> Option<StreamParams> {
+        let changed = self.current != self.target || self.fps_step > 0 || self.res_step > 0;
+        self.current = self.target;
+        let structural = self.fps_step > 0 || self.res_step > 0;
+        self.fps_step = 0;
+        self.res_step = 0;
+        self.pending = None;
+        changed.then(|| StreamParams {
+            kbps: self.target,
+            fps: structural.then_some(self.base_fps),
+            size: structural.then_some((self.base_w, self.base_h)),
+        })
+    }
+
+    /// A new session will start with a probe burst.
+    pub fn expect_startup_probe(&mut self) {
+        self.startup_probe = true;
+        self.awaiting = None;
+    }
+
+    /// A probe burst ended: `sent_kbps` went out, `recv_kbps` arrived with `loss` (0..1).
+    pub fn probe(&mut self, sent_kbps: u32, recv_kbps: u32, loss: f32) {
+        log::info!("probe: sent {sent_kbps} kbps, received {recv_kbps} kbps, loss {:.1} %", loss * 100.0);
+        if self.awaiting.take().is_some() {
+            self.recovery_probe(sent_kbps, recv_kbps, loss);
+            return;
+        }
+        if !std::mem::take(&mut self.startup_probe) {
+            return;
+        }
+        // The path carries the bitrate (FEC included): start as set.
+        if !self.enabled || (loss <= 0.02 && recv_kbps >= self.target) {
+            return;
+        }
+        // Less got through than went out: about what the path carries, minus FEC and headroom.
+        let new = fits(recv_kbps).max(self.floor()).min(self.target);
+        if new < self.current {
+            log::info!("probe: starting at {new} kbps instead of {}", self.current);
+            self.current = new;
+            self.last_change = Instant::now();
+            self.pending = Some(Change { kbps: Some(new), fps: None, size: None, reason: Some(Reason::Probe), kind: Kind::Bitrate, value: new / 1000 });
+        }
+    }
+
+    /// Recovery probe result: the burst went out on top of the video.
+    fn recovery_probe(&mut self, sent_kbps: u32, recv_kbps: u32, loss: f32) {
+        let now = Instant::now();
+        if !self.enabled || !self.reduced() {
+            return;
+        }
+        if loss <= 0.02 && (recv_kbps + self.last_recv) as f32 >= self.target as f32 * 0.95 {
+            // The video plus the burst reached the set bitrate: room for all of it: back to the user's settings in one step.
+            let structural = self.fps_step > 0 || self.res_step > 0;
+            let kind = if self.res_step > 0 { Kind::Resolution } else if self.fps_step > 0 { Kind::Fps } else { Kind::Bitrate };
+            let c = Change {
+                kbps: Some(self.target),
+                fps: (self.fps_step > 0).then_some(self.base_fps),
+                size: (self.res_step > 0).then_some((self.base_w, self.base_h)),
+                reason: None,
+                kind,
+                value: match kind { Kind::Bitrate => self.target / 1000, Kind::Fps => self.base_fps, Kind::Resolution => 100 },
+            };
+            log::info!("adapt: probe found room, back to {} kbps{}", self.target, if structural { " and full frame rate / resolution" } else { "" });
+            self.current = self.target;
+            self.fps_step = 0;
+            self.res_step = 0;
+            self.probe_wait = PROBE_WAIT_MIN;
+            self.last_up = Some(now);
+            self.pending = Some(c);
+        } else {
+            // Part of it got through: the path carries the video plus that.
+            // When all of the burst arrived, the link carried it on top of the video. When only
+            // part did, the burst and the video shared a full link and the video got less than
+            // the second before: the link carries about the larger of the two. (Adding them
+            // went up to 58 Mbps under a 40 Mbps limit, 2026-12-06.)
+            let all = loss <= 0.02 && recv_kbps as f32 >= sent_kbps as f32 * 0.95;
+            let carried = if all { recv_kbps + self.last_recv } else { recv_kbps.max(self.last_recv) };
+            let room = fits(carried).min(self.ceiling());
+            if room as f32 > self.current as f32 * 1.1 {
+                log::info!("adapt: probe found some room, {} -> {room} kbps", self.current);
+                self.current = room;
+                self.last_up = Some(now);
+                self.pending = Some(Change { kbps: Some(room), fps: None, size: None, reason: None, kind: Kind::Bitrate, value: room / 1000 });
+            }
+            self.probe_wait = (self.probe_wait * 2).min(PROBE_WAIT_MAX);
+        }
+        self.next_probe = now + self.probe_wait;
+    }
+
+    /// Below the user's settings.
+    fn reduced(&self) -> bool {
+        (self.current as f32) < self.target as f32 * 0.95 || self.fps_step > 0 || self.res_step > 0
+    }
+
+    /// A change decided outside the tick (probe), at most once.
+    pub fn take_pending(&mut self) -> Option<Change> {
+        self.pending.take()
+    }
+
+    fn fps_levels(&self) -> Vec<u32> {
+        let mut v = vec![self.base_fps];
+        for f in [60, 30] {
+            if f < *v.last().unwrap() {
+                v.push(f);
+            }
+        }
+        v
+    }
+
+    fn res_levels(&self) -> Vec<u32> {
+        let mut v = vec![100];
+        for p in &RES_STEPS[1..] {
+            if self.base_w * p / 100 >= MIN_WIDTH {
+                v.push(*p);
+            }
+        }
+        v
+    }
+
+    fn floor(&self) -> u32 {
+        let f = MIN_KBPS as f32 * 0.6f32.powi((self.fps_step + self.res_step) as i32);
+        (f as u32).max(MIN_KBPS_ABS).min(self.target)
+    }
+
+    /// Highest bitrate at the current frame rate: in design mode the bitrate follows the frame
+    /// rate (bits per frame stay), so the ceiling does too.
+    fn ceiling(&self) -> u32 {
+        if !self.design || self.fps_step == 0 {
+            return self.target;
+        }
+        let l = self.fps_levels();
+        round(self.target as f32 * l[self.fps_step] as f32 / l[0] as f32).min(self.target)
+    }
+
+    fn order(&self) -> [Knob; 3] {
+        if self.design { [Knob::Fps, Knob::Bitrate, Knob::Res] } else { [Knob::Bitrate, Knob::Fps, Knob::Res] }
+    }
+
+    fn size_at(&self, step: usize) -> (u32, u32) {
+        let p = self.res_levels()[step];
+        ((self.base_w * p / 100) & !1, (self.base_h * p / 100) & !1)
+    }
+
+    /// One step down, if there is one left.
+    fn down(&mut self, why: Reason, recv_kbps: u32, queue_ms: f32) -> Option<Change> {
+        for knob in self.order() {
+            match knob {
+                Knob::Bitrate if self.current > self.floor() => {
+                    let by_link = fits(recv_kbps) as f32;
+                    let cur = self.current as f32;
+                    // Queueing while the video runs at full rate: the link is full and carries
+                    // what arrived. Go straight to what fits instead of a blind 30 % cut.
+                    let full = why == Reason::Delay && recv_kbps as f32 >= cur * 0.9;
+                    let mut new = if full { by_link.min(cur * 0.9) } else { cur * DOWN };
+                    // Sending a lot and it still struggles: the link carries about what arrived.
+                    if !full && (recv_kbps > self.current / 2 || (queue_ms > SATURATED_MS && recv_kbps > 1_000)) {
+                        new = new.min(by_link);
+                    }
+                    let new = round(new.max(self.current as f32 * 0.25)).max(self.floor());
+                    self.current = new;
+                    return Some(Change { kbps: Some(new), fps: None, size: None, reason: Some(why), kind: Kind::Bitrate, value: new / 1000 });
+                }
+                Knob::Fps if self.fps_step + 1 < self.fps_levels().len() => {
+                    let levels = self.fps_levels();
+                    let (old, new) = (levels[self.fps_step], levels[self.fps_step + 1]);
+                    self.fps_step += 1;
+                    // Design mode: every frame keeps its bits.
+                    let kbps = self.design.then(|| {
+                        self.current = round(self.current as f32 * new as f32 / old as f32).max(self.floor());
+                        self.current
+                    });
+                    return Some(Change { kbps, fps: Some(new), size: None, reason: Some(why), kind: Kind::Fps, value: new });
+                }
+                Knob::Res if self.res_step + 1 < self.res_levels().len() => {
+                    self.res_step += 1;
+                    let size = self.size_at(self.res_step);
+                    let value = self.res_levels()[self.res_step];
+                    return Some(Change { kbps: None, fps: None, size: Some(size), reason: Some(why), kind: Kind::Resolution, value });
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// Once a second. Counters are totals since the stream started; `recv_kbps` is what
     /// arrived over the last second.
     pub fn tick(&mut self, lost: u64, repaired: u64, datagrams: u64, recv_kbps: u32) -> Tick {
         let now = Instant::now();
+        self.last_recv = recv_kbps;
         let (dl, dr, dd) = match self.last {
             Some((l, r, d)) => (lost.saturating_sub(l), repaired.saturating_sub(r), datagrams.saturating_sub(d)),
             None => (0, 0, 0),
@@ -160,7 +474,11 @@ impl Adapt {
         };
         (self.rtt_min, self.rtt_sum, self.rtt_n) = (f32::MAX, 0.0, 0);
 
-        let reason = if dl >= 2 || loss > LOSS_BAD {
+        // Right after a new session process the picture restarts: don't judge it yet.
+        let settling = self.last_structural && now.duration_since(self.last_change) < Duration::from_secs(2);
+        let reason = if settling {
+            None
+        } else if dl >= 2 || loss > LOSS_BAD {
             Some(Reason::Loss)
         } else if queue > QUEUE_BAD_MS {
             Some(Reason::Delay)
@@ -176,58 +494,74 @@ impl Adapt {
             self.good_since = now;
         }
 
-        let mut change = None;
-        let floor = MIN_KBPS.min(self.target);
-        let nbad = self.bad.iter().filter(|b| b.is_some()).count();
-        if !self.enabled {
-            if self.current != self.target {
-                self.current = self.target;
-                change = Some((self.target, None));
-            }
-        } else if nbad >= 2 && now.duration_since(self.last_change) >= Duration::from_secs(2) && self.current > floor {
-            let mut new = self.current as f32 * DOWN;
-            // Sending a lot and it still queues: the link carries about what arrived. Leave
-            // room for FEC (~25 %) and some headroom.
-            if recv_kbps > self.current / 2 {
-                new = new.min(recv_kbps as f32 * 0.75);
-            }
-            let new = round(new).max(floor);
-            if self.last_up.is_some_and(|t| now.duration_since(t) < Duration::from_secs(20)) {
-                self.up_wait = (self.up_wait * 2).min(UP_WAIT_MAX);
-            }
-            let why = self.bad.iter().rev().flatten().next().copied();
-            log::info!(
-                "adapt: {} -> {new} kbps ({:?}: loss {:.1} %, {dl} frames lost, queue {queue:.0} ms, receiving {recv_kbps} kbps); next step up after {} s",
-                self.current, why, loss * 100.0, self.up_wait.as_secs()
-            );
-            self.current = new;
-            self.last_change = now;
-            self.bad.clear();
-            change = Some((new, why));
-        } else if self.current < self.target
-            && now.duration_since(self.good_since) >= self.up_wait
-            && now.duration_since(self.last_change) >= self.up_wait
-        {
-            let new = round(self.current as f32 * UP).min(self.target);
-            log::info!("adapt: stable for {} s, {} -> {new} kbps", self.up_wait.as_secs(), self.current);
-            self.current = new;
-            self.last_change = now;
-            self.last_up = Some(now);
-            change = Some((new, None));
+        let mut change = self.pending.take();
+        let mut probe_kbps = None;
+        let mut probe_ms = PROBE_MS_MAX;
+        // A recovery probe whose result never came: count it as no room.
+        if self.awaiting.is_some_and(|t| now.duration_since(t) > Duration::from_secs(3)) {
+            self.awaiting = None;
+            self.probe_wait = (self.probe_wait * 2).min(PROBE_WAIT_MAX);
+            self.next_probe = now + self.probe_wait;
         }
-        if now.duration_since(self.good_since) >= Duration::from_secs(60) {
-            self.up_wait = UP_WAIT_MIN;
+        let nbad = self.bad.iter().filter(|b| b.is_some()).count();
+        let gap = if self.last_structural { Duration::from_secs(4) } else { Duration::from_secs(2) };
+        if change.is_some() || !self.enabled {
+        } else if nbad >= 2 && now.duration_since(self.last_change) >= gap {
+            let why = self.bad.iter().rev().flatten().next().copied().unwrap_or(Reason::Loss);
+            let before = (self.current, self.fps_step, self.res_step);
+            if let Some(c) = self.down(why, recv_kbps, queue) {
+                // Trouble right after going back up: probe less eagerly.
+                if self.last_up.is_some_and(|t| now.duration_since(t) < Duration::from_secs(20)) {
+                    self.probe_wait = (self.probe_wait * 2).min(PROBE_WAIT_MAX);
+                }
+                self.next_probe = now + self.probe_wait;
+                self.awaiting = None;
+                log::info!(
+                    "adapt: down {:?} {before:?} -> {c:?} ({why:?}: loss {:.1} %, {dl} frames lost, queue {queue:.0} ms, receiving {recv_kbps} kbps)",
+                    c.kind, loss * 100.0
+                );
+                self.bad.clear();
+                change = Some(c);
+            }
+        } else if self.reduced()
+            && self.awaiting.is_none()
+            && now >= self.next_probe
+            && now.duration_since(self.good_since) >= PROBE_WAIT_MIN
+            && now.duration_since(self.last_change) >= PROBE_WAIT_MIN
+        {
+            // Room to go back up? The probe tops the video up to the set bitrate, whatever the
+            // video sends now. A static picture sends little, so sizing it by the bitrate gap
+            // alone passed on links that then filled up as soon as a window was dragged.
+            let p = self.target.saturating_sub(recv_kbps).clamp(20_000, 400_000);
+            log::info!("adapt: clean for {} s, probing at {p} kbps", now.duration_since(self.good_since).as_secs());
+            self.awaiting = Some(now);
+            probe_kbps = Some(p);
+            // Short enough that on a link that only carries the current bitrate, the burst
+            // queues for at most PROBE_QUEUE: a 0.4 s burst at 146 Mbps into a 4 Mbps limit
+            // queued for 40 s and froze the picture (2026-12-06).
+            probe_ms = ((self.current as u64 * PROBE_QUEUE.as_millis() as u64 / p as u64) as u32).clamp(PROBE_MS_MIN, PROBE_MS_MAX);
+        }
+        if let Some(c) = &change {
+            self.last_change = now;
+            self.last_structural = c.kind != Kind::Bitrate;
         }
 
         let quality = if self.poor_until.is_some_and(|t| now < t) {
             Quality::Poor
-        } else if (self.current as f32) < self.target as f32 * 0.95 {
+        } else if self.reduced() {
             Quality::Reduced
         } else {
             Quality::Good
         };
-        Tick { change, quality, rtt_ms: rtt.unwrap_or(0.0), queue_ms: queue }
+        Tick { change, probe_kbps, probe_ms, quality, rtt_ms: rtt.unwrap_or(0.0), queue_ms: queue }
     }
+}
+
+/// Parameters to go back to (adaptation switched off).
+pub struct StreamParams {
+    pub kbps: u32,
+    pub fps: Option<u32>,
+    pub size: Option<(u32, u32)>,
 }
 
 /// To whole Mbps.
@@ -239,40 +573,160 @@ fn round(kbps: f32) -> u32 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn steps_down_on_two_bad_seconds_and_respects_floor() {
-        let mut a = Adapt::new(100_000);
+    fn bad_seconds(a: &mut Adapt, n: usize, d: &mut u64, r: &mut u64) -> Option<Change> {
+        let mut got = None;
+        for _ in 0..n {
+            *d += 1000;
+            *r += 100;
+            if let Some(c) = a.tick(0, *r, *d, 0).change {
+                got = Some(c);
+            }
+        }
+        got
+    }
+
+    fn aged(mut a: Adapt) -> Adapt {
         a.last_change = Instant::now() - Duration::from_secs(10);
-        let mut d = 0;
-        let mut tick = |a: &mut Adapt, repaired: u64| {
-            d += 1000;
-            a.tick(0, repaired, d, 0)
-        };
-        assert!(tick(&mut a, 0).change.is_none());
-        assert!(tick(&mut a, 100).change.is_none()); // one bad second
-        let t = tick(&mut a, 200); // two
-        assert_eq!(t.change, Some((70_000, Some(Reason::Loss))));
-        assert_eq!(t.quality, Quality::Poor);
+        a
+    }
+
+    #[test]
+    fn steps_down_on_two_bad_seconds() {
+        let mut a = aged(Adapt::new(100_000, 144, 3200, 2136));
+        let (mut d, mut r) = (0, 0);
+        a.tick(0, 0, 0, 0);
+        let c = bad_seconds(&mut a, 2, &mut d, &mut r).unwrap();
+        assert_eq!((c.kind, c.kbps, c.reason), (Kind::Bitrate, Some(70_000), Some(Reason::Loss)));
     }
 
     #[test]
     fn queueing_counts_as_bad() {
-        let mut a = Adapt::new(150_000);
-        a.last_change = Instant::now() - Duration::from_secs(10);
+        let mut a = aged(Adapt::new(150_000, 60, 1920, 1080));
         a.rtt(2.0);
         a.rtt(2.0);
         a.tick(0, 0, 0, 0);
         for _ in 0..2 {
             a.rtt(300.0);
             a.rtt(320.0);
-            let t = a.tick(0, 0, 0, 120_000);
-            if let Some((kbps, why)) = t.change {
-                assert_eq!(why, Some(Reason::Delay));
-                // 70 % of 150 = 105, but only 120 arrived: 75 % of that.
-                assert_eq!(kbps, 90_000);
+            if let Some(c) = a.tick(0, 0, 0, 120_000).change {
+                assert_eq!(c.reason, Some(Reason::Delay));
+                // 70 % of 150 = 105; 120 arrived, 90 % of that is more.
+                assert_eq!(c.kbps, Some(105_000));
                 return;
             }
         }
         panic!("no step down");
+    }
+
+    #[test]
+    fn saturated_link_drops_to_what_arrives_in_one_step() {
+        let mut a = Adapt::new(150_000, 60, 1920, 1080);
+        let c = a.down(Reason::Delay, 60_000, 2000.0).unwrap();
+        assert_eq!(c.kbps, Some(54_000));
+    }
+
+    #[test]
+    fn full_motion_on_a_full_link_goes_to_what_fits() {
+        // USB 2.0 carries ~169 Mbps; 180 is set and a window is dragged.
+        let mut a = Adapt::new(180_000, 144, 3200, 2136);
+        let c = a.down(Reason::Delay, 169_000, 160.0).unwrap();
+        assert_eq!(c.kbps, Some(152_000));
+    }
+
+    #[test]
+    fn recovery_probe_covers_full_motion_on_top_of_the_video() {
+        let mut a = Adapt::new(180_000, 144, 3200, 2136);
+        a.current = 152_000;
+        a.last_change = Instant::now() - Duration::from_secs(10);
+        a.good_since = Instant::now() - Duration::from_secs(10);
+        // Static picture: 10 Mbps of video, so the probe fills the rest of the 180.
+        let t = a.tick(0, 0, 0, 10_000);
+        assert_eq!(t.probe_kbps, Some(170_000));
+        // 300 ms of 152 Mbps, sent at 170: 268 ms.
+        assert_eq!(t.probe_ms, 268);
+        // USB 2.0 carries 158 of it: stay where it fits instead of going back to 180.
+        a.probe(170_000, 158_000, 0.0);
+        assert!(a.take_pending().is_none());
+        // On a link that carries it all, back to 180.
+        a.awaiting = Some(Instant::now());
+        a.probe(170_000, 170_000, 0.0);
+        assert_eq!(a.take_pending().unwrap().kbps, Some(180_000));
+    }
+
+    #[test]
+    fn recovery_probe_restores_everything_when_it_all_gets_through() {
+        let mut a = Adapt::new(150_000, 144, 3200, 2136);
+        a.startup_probe = false;
+        a.current = 8_000;
+        a.fps_step = 1;
+        a.awaiting = Some(Instant::now());
+        a.probe(184_000, 183_000, 0.0);
+        let c = a.take_pending().unwrap();
+        assert_eq!((c.kbps, c.fps, c.kind), (Some(150_000), Some(144), Kind::Fps));
+        assert!(!a.reduced());
+    }
+
+    #[test]
+    fn recovery_probe_goes_partway_when_part_gets_through() {
+        let mut a = Adapt::new(150_000, 60, 1920, 1080);
+        a.startup_probe = false;
+        a.current = 8_000;
+        a.awaiting = Some(Instant::now());
+        a.probe(184_000, 32_000, 0.4);
+        let c = a.take_pending().unwrap();
+        assert_eq!(c.kbps, Some(29_000));
+        assert_eq!(a.probe_wait, PROBE_WAIT_MIN * 2);
+    }
+
+    #[test]
+    fn one_drop_keeps_a_quarter() {
+        let mut a = Adapt::new(150_000, 60, 1920, 1080);
+        let c = a.down(Reason::Loss, 2_000, 500.0).unwrap();
+        assert_eq!(c.kbps, Some(38_000));
+    }
+
+    #[test]
+    fn default_ladder_bitrate_then_fps_then_resolution() {
+        let mut a = Adapt::new(10_000, 144, 3200, 2136);
+        a.current = 8_000; // at the floor
+        a.last_change = Instant::now() - Duration::from_secs(10);
+        let c = a.down(Reason::Loss, 0, 0.0).unwrap();
+        assert_eq!((c.kind, c.fps, c.kbps), (Kind::Fps, Some(60), None));
+        // The floor dropped with the frame rate: the bitrate can follow.
+        let c = a.down(Reason::Loss, 0, 0.0).unwrap();
+        assert_eq!(c.kind, Kind::Bitrate);
+        a.current = a.floor();
+        let c = a.down(Reason::Loss, 0, 0.0).unwrap();
+        assert_eq!((c.kind, c.fps), (Kind::Fps, Some(30)));
+        a.current = a.floor();
+        let c = a.down(Reason::Loss, 0, 0.0).unwrap();
+        assert_eq!((c.kind, c.size, c.value), (Kind::Resolution, Some((2400, 1602)), 75));
+
+    }
+
+    #[test]
+    fn design_mode_gives_up_frame_rate_first_and_keeps_bits_per_frame() {
+        let mut a = Adapt::new(120_000, 120, 3200, 2136);
+        a.design = true;
+        let c = a.down(Reason::Delay, 0, 0.0).unwrap();
+        assert_eq!((c.kind, c.fps, c.kbps), (Kind::Fps, Some(60), Some(60_000)));
+    }
+
+    #[test]
+    fn probe_starts_lower_when_less_gets_through() {
+        let mut a = Adapt::new(150_000, 60, 1920, 1080);
+        a.probe(195_000, 196_000, 0.0);
+        assert!(a.take_pending().is_none());
+        // USB 2.0: 162 of 195 Mbps arrived, more than the 150 Mbps set (FEC included).
+        a.expect_startup_probe();
+        a.probe(195_000, 162_000, 0.0);
+        assert!(a.take_pending().is_none());
+        // Only the first result counts as the startup probe.
+        a.probe(195_000, 80_000, 0.3);
+        assert!(a.take_pending().is_none());
+        a.expect_startup_probe();
+        a.probe(195_000, 80_000, 0.3);
+        let c = a.take_pending().unwrap();
+        assert_eq!((c.kbps, c.reason), (Some(72_000), Some(Reason::Probe)));
     }
 }

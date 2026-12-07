@@ -226,8 +226,15 @@
     <string name="bitrate_adaptive_on">网络变差时降低码率，好转后调回设定值。</string>
     <string name="bitrate_adaptive_off">码率固定为设定值。网络变差时画面可能卡顿。</string>
     <string name="bitrate_reduced">当前 %1$d Mbps，网络好转后调回。</string>
-    <string name="adapt_loss">网络丢包增多，码率降到 %1$d Mbps</string>
-    <string name="adapt_delay">网络延迟升高，码率降到 %1$d Mbps</string>
+    <string name="adapt_cause_loss">网络丢包增多</string>
+    <string name="adapt_cause_delay">网络延迟升高</string>
+    <string name="adapt_cause_probe">网络带宽不足</string>
+    <string name="adapt_bitrate">%1$s，码率降到 %2$d Mbps</string>
+    <string name="adapt_fps">%1$s，帧率降到 %2$d fps</string>
+    <string name="adapt_resolution">%1$s，分辨率降到 %2$d%%</string>
+    <string name="display_design">设计模式</string>
+    <string name="display_design_hint">码率更高，开启 10 位色深。网络不够时先降帧率，保住清晰度。</string>
+    <string name="design_insufficient">当前画质不足以保证色彩和细节准确</string>
     <string name="net_rtt">往返延迟</string>
     <string name="quality_good">连接良好</string>
     <string name="quality_reduced">码率已降低</string>

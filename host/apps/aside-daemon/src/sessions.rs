@@ -156,6 +156,26 @@ async fn spawn_aside(bind: IpAddr, link: AsideLink, input: InputOptions, device:
     spawn(&spec, device, Some(cert), Some(link), events).await
 }
 
+/// The tablet's adaptation stepped down (M4.3): tray notice, one a minute at most (it may take
+/// several steps in a row). Not for the startup probe.
+fn adapt_notice(status: &Status, last: &mut Option<Instant>, device: &str, c: &StreamChange) {
+    let Some(reason) = c.reason.as_deref() else { return };
+    tracing::info!("{device}: adaptation stepped down ({reason}, receiving {} kbps): {c:?}", c.measured_kbps.unwrap_or_default());
+    if reason == "probe" || last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+        return;
+    }
+    *last = Some(Instant::now());
+    let cause = s::s(if reason == "loss" { "adapt-cause-loss" } else { "adapt-cause-delay" });
+    let (key, value) = if let (Some(w), Some(h)) = (c.width, c.height) {
+        ("notify-adapt-resolution", format!("{w}×{h}"))
+    } else if let Some(f) = c.fps {
+        ("notify-adapt-fps", f.to_string())
+    } else {
+        ("notify-adapt-bitrate", (c.bitrate_kbps.unwrap_or_default() / 1000).to_string())
+    };
+    status.notify(&s::s("notify-adapt-title"), &s::t(key, &[("device", device.into()), ("cause", cause.into()), ("value", value.into())]));
+}
+
 /// Stream change: stops the session process and starts a new one with the changed request and
 /// the next epoch. The tablet's control connection stays; it gets `streamChanged`.
 async fn restart_aside(
@@ -173,6 +193,9 @@ async fn restart_aside(
         if let Some(t) = c.ten_bit { link.request.ten_bit = t; }
         if let Some(o) = c.orientation { link.request.orientation = Some(o); }
     }
+    // The path was probed when the stream started; a new process for a stream change doesn't
+    // probe again.
+    link.request.probe_kbps = None;
     link.epoch = link.epoch.wrapping_add(1).max(2);
     tracing::info!(
         "stream change: cap {}x{}@{}, {} kbps -> new session process (epoch {})",
@@ -331,6 +354,10 @@ pub async fn run(
                 Some(ManagerCmd::AsideMsg { id, msg }) => {
                     let Some(r) = running.as_mut().filter(|r| r.is_aside(id)) else { continue };
                     match msg {
+                        // Probe request (M4.3 recovery): the running session sends the burst.
+                        Msg::Stream(change) if change.probe_only() => {
+                            send_cmd(r, &SessionCmd::Stream(change)).await;
+                        }
                         // Bitrate only (the tablet's adaptation, or its bitrate setting): the running
                         // encoder takes it (M4.3).
                         Msg::Stream(change) if change.bitrate_only() => {
@@ -338,18 +365,11 @@ pub async fn run(
                             if let Some(a) = r.aside.as_mut() {
                                 a.request.bitrate_kbps = kbps;
                             }
-                            if let Some(reason) = change.reason.as_deref() {
-                                tracing::info!("{} lowered the bitrate to {kbps} kbps ({reason}, receiving {} kbps)", r.device, change.measured_kbps.unwrap_or_default());
-                                // One notice a minute at most: adaptation may step down several times.
-                                if last_adapt_notice.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(60)) {
-                                    last_adapt_notice = Some(Instant::now());
-                                    let key = if reason == "loss" { "notify-bitrate-loss" } else { "notify-bitrate-delay" };
-                                    status.notify(&s::s("notify-bitrate-lowered"), &s::t(key, &[("device", r.device.as_str().into()), ("mbps", (kbps / 1000).to_string().into())]));
-                                }
-                            }
+                            adapt_notice(&status, &mut last_adapt_notice, &r.device, &change);
                             send_cmd(r, &SessionCmd::Stream(change)).await;
                         }
                         Msg::Stream(change) => {
+                            adapt_notice(&status, &mut last_adapt_notice, &r.device, &change);
                             let old = running.take().unwrap();
                             match restart_aside(old, Some(change), bind, ev_tx.clone()).await {
                                 Ok(r) => running = Some(r),

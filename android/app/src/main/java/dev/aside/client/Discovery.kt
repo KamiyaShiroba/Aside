@@ -67,6 +67,9 @@ object HostPrefs {
     fun setPresetKbps(context: Context, id: String, usb: Boolean, v: Int) = prefs(context).edit().putInt("bitratePreset${link(usb)}:$id", v).apply()
     fun customKbps(context: Context, id: String, usb: Boolean) = prefs(context).getInt("bitrateCustomKbps${link(usb)}:$id", 0)
     fun setCustomKbps(context: Context, id: String, usb: Boolean, v: Int) = prefs(context).edit().putInt("bitrateCustomKbps${link(usb)}:$id", v).apply()
+    /** Design mode (design §8.1): higher auto bitrate, 10-bit, frame rate goes first. */
+    fun design(context: Context, id: String) = prefs(context).getBoolean("design:$id", false)
+    fun setDesign(context: Context, id: String, v: Boolean) = prefs(context).edit().putBoolean("design:$id", v).apply()
     /** Bitrate adaptation (M4.3); off = the bitrate stays as set. */
     fun adaptive(context: Context, id: String) = prefs(context).getBoolean("adaptive:$id", true)
     fun setAdaptive(context: Context, id: String, v: Boolean) = prefs(context).edit().putBoolean("adaptive:$id", v).apply()

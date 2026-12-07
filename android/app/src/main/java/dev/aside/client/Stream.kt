@@ -45,6 +45,10 @@ data class StreamStats(
     /** Bumps each time adaptation lowers the bitrate; why: loss | delay. */
     val adaptSerial: Int = 0,
     val adaptReason: String? = null,
+    /** What the last step down changed (bitrate | fps | resolution) and its value. */
+    val adaptKind: String? = null,
+    val adaptValue: Int = 0,
+    val design: Boolean = false,
 ) {
     /** "USB 2.0 · 480 Mbps", "USB 3 · 5 Gbps", or "USB". */
     val usbLabel: String get() = when {
@@ -90,6 +94,9 @@ fun parseStreamStats(json: String): StreamStats = runCatching {
         queueMs = o.optDouble("queueMs").toFloat(),
         adaptSerial = o.optInt("adaptSerial"),
         adaptReason = if (o.isNull("adaptReason")) null else o.optString("adaptReason"),
+        adaptKind = if (o.isNull("adaptKind")) null else o.optString("adaptKind"),
+        adaptValue = o.optInt("adaptValue"),
+        design = o.optBoolean("design"),
     )
 }.getOrDefault(StreamStats())
 

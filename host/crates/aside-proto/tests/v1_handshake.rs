@@ -38,7 +38,7 @@ impl Drop for TestLink {
 }
 
 fn info(epoch: u16) -> StreamInfo {
-    StreamInfo { width: 1600, height: 1000, fps: 60, bitrate_kbps: 20000, codec: "hevc".into(), udp_port: 47160, input_port: 0, key: "AAAAAAAAAAAAAAAAAAAAAA==".into(), epoch, bit_depth: 8, full_range: false }
+    StreamInfo { width: 1600, height: 1000, fps: 60, bitrate_kbps: 20000, codec: "hevc".into(), udp_port: 47160, input_port: 0, key: "AAAAAAAAAAAAAAAAAAAAAA==".into(), epoch, bit_depth: 8, full_range: false, resume: String::new() }
 }
 
 impl HostInfo for TestHost {
@@ -189,7 +189,7 @@ async fn pairing_qr_and_code() {
 async fn session_start_relay_and_stop() {
     let (addr, fp, host) = start_host().await;
     let client = ClientIdentity::load_or_create(&temp_dir("client")).unwrap();
-    let req = StartRequest { width: 1600, height: 1000, fps: 60, bitrate_kbps: 20000, codecs: vec!["hevc".into()], udp_port: 5000, view_only: false, ten_bit: false, orientation: None };
+    let req = StartRequest { width: 1600, height: 1000, fps: 60, bitrate_kbps: 20000, codecs: vec!["hevc".into()], udp_port: 5000, view_only: false, ten_bit: false, orientation: None, probe_kbps: None };
 
     // Not paired: refused.
     let (mut tls, _) = connect(addr, &fp, &client, &hello()).await.unwrap();
