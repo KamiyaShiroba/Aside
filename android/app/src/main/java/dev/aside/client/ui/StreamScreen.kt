@@ -324,6 +324,8 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
                                     device.codecs.joinToString(","),
                                     host.inputBlocked || HostPrefs.viewOnly(ctx, host.id),
                                     device.main10 && HostPrefs.tenBit(ctx, host.id),
+                                    // HDR10 capability (0 = none); the PC streams HDR while Windows HDR is on.
+                                    device.hdr?.get(0) ?: 0f, device.hdr?.get(1) ?: 0f, device.hdr?.get(2) ?: 0f,
                                 )
                                 Native.streamAdaptive(HostPrefs.adaptive(ctx, host.id))
                                 Native.streamDesign(HostPrefs.design(ctx, host.id))

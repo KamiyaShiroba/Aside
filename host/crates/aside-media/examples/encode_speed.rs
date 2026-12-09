@@ -16,7 +16,7 @@ fn main() -> anyhow::Result<()> {
         std::env::set_var("ASIDE_ENC_SPEED", &v);
         let (tx, rx) = mpsc::channel::<EncodedFrame>();
         let p = VideoPipeline::start(
-            VideoParams { monitor: monitor.clone(), width: w & !1, height: h & !1, fps: hz, bitrate_kbps: 60_000, codec: Codec::Hevc, full_range: false, ten_bit: false },
+            VideoParams { monitor: monitor.clone(), width: w & !1, height: h & !1, fps: hz, bitrate_kbps: 60_000, codec: Codec::Hevc, full_range: false, ten_bit: false, hdr: None },
             move |f| { let _ = tx.send(f); },
         )?;
         // Keep the encoder busy: a keep-alive / refine frame every so often is not enough, so ask

@@ -30,6 +30,8 @@ export interface State {
   version: string
   pairing: { qr: string; code: string; expiresAt: number; codeUsable: boolean } | null
   lastPaired: { name: string; at: number } | null
+  /** Windows HDR on the virtual display; null when no paired tablet shows HDR. */
+  hdr: { on: boolean } | null
 }
 
 export type Request =
@@ -40,6 +42,7 @@ export type Request =
   | { op: 'unpair'; id: string }
   | { op: 'startPairing' }
   | { op: 'stopPairing' }
+  | { op: 'setHdr'; on: boolean }
 
 interface Response { ok: boolean; error?: string; state?: State }
 

@@ -66,7 +66,7 @@ object Native {
      * Start streaming from a paired host into [surface]. Returns at once; poll [streamStats].
      * [codecs]: hardware decoders, preferred first, comma-separated ("hevc,h264").
      */
-    external fun streamStart(hostId: String, surface: android.view.Surface, width: Int, height: Int, fps: Int, bitrateKbps: Int, codecs: String, viewOnly: Boolean, tenBit: Boolean): Boolean
+    external fun streamStart(hostId: String, surface: android.view.Surface, width: Int, height: Int, fps: Int, bitrateKbps: Int, codecs: String, viewOnly: Boolean, tenBit: Boolean, hdrMaxNits: Float, hdrMaxAvgNits: Float, hdrMinNits: Float): Boolean
     external fun streamStop()
     /**
      * Change stream parameters mid-session; 0 = unchanged. [tenBit]: -1 unchanged, 0 / 1.

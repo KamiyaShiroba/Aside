@@ -169,6 +169,9 @@ mod jni_api {
         codecs: JString,
         view_only: jni::sys::jboolean,
         ten_bit: jni::sys::jboolean,
+        hdr_max_nits: jni::sys::jfloat,
+        hdr_max_avg_nits: jni::sys::jfloat,
+        hdr_min_nits: jni::sys::jfloat,
     ) -> jni::sys::jboolean {
         let Some(core) = super::core() else { return 0 };
         let id = string(&mut env, &host_id);
@@ -191,6 +194,7 @@ mod jni_api {
             ten_bit: ten_bit != 0,
             orientation: None,
             probe_kbps: None,
+            hdr: (hdr_max_nits > 0.0).then_some(aside_proto::v1::msg::HdrCaps { max_nits: hdr_max_nits, max_avg_nits: hdr_max_avg_nits, min_nits: hdr_min_nits }),
         };
         let mut slot = STREAM.lock().unwrap();
         // A previous stream (if any) stops before the new one takes the surface.

@@ -7,10 +7,11 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use aside_media::encode::Hdr10;
 use aside_media::{gpu, Codec, EncodedFrame, VideoParams, VideoPipeline};
 use aside_proto::ipc::{AsideStart, InputOptions, SessionEvent};
 use aside_proto::v1::media::{self, Cipher, Packetizer};
-use aside_proto::v1::msg::{StartRequest, StreamChange, StreamInfo};
+use aside_proto::v1::msg::{HdrInfo, StartRequest, StreamChange, StreamInfo};
 use base64::Engine;
 use tokio::sync::mpsc;
 
@@ -97,8 +98,23 @@ fn plan(req: &StartRequest, monitor: Option<&str>) -> Result<(VideoParams, &'sta
         codec,
         full_range: false,
         ten_bit: req.ten_bit,
+        hdr: if codec == Codec::Hevc && req.hdr.is_some() { monitor.and_then(hdr10_for) } else { None },
     };
     Ok((params, name))
+}
+
+/// HDR10 metadata when Windows HDR is on for the display (M5.1): its colour volume from the EDID.
+fn hdr10_for(monitor: &str) -> Option<Hdr10> {
+    if gpu::hdr_state(monitor) != Some((true, true)) {
+        return None;
+    }
+    let c = gpu::display_color(monitor);
+    let max = c.map(|c| c.max_nits).filter(|&n| n > 0.0).unwrap_or(1000.0);
+    let min = c.map(|c| c.min_nits).unwrap_or(0.0);
+    let fall = c.map(|c| c.max_full_frame_nits).filter(|&n| n > 0.0).unwrap_or(max);
+    // Without a valid gamut from the EDID: Display P3, D65.
+    let primaries = c.map(|c| c.primaries).filter(|p| p.iter().all(|xy| xy[0] > 0.0 && xy[1] > 0.0)).unwrap_or([[0.68, 0.32], [0.265, 0.69], [0.15, 0.06], [0.3127, 0.329]]);
+    Some(Hdr10 { max_nits: max.round() as u32, min_nits_x10000: (min * 10000.0).round() as u32, max_cll: max.round() as u32, max_fall: fall.round() as u32, primaries })
 }
 
 fn start_video(
@@ -128,8 +144,9 @@ fn start_video(
         input_port,
         key: key_b64.into(),
         epoch: pk.epoch,
-        bit_depth: if params.ten_bit && params.codec == Codec::Hevc { 10 } else { 8 },
-        full_range: params.full_range,
+        bit_depth: if (params.ten_bit || params.hdr.is_some()) && params.codec == Codec::Hevc { 10 } else { 8 },
+        full_range: params.full_range && params.hdr.is_none(),
+        hdr: params.hdr.map(|m| HdrInfo { max_nits: m.max_nits, min_nits: m.min_nits_x10000 as f32 / 10000.0, max_cll: m.max_cll, max_fall: m.max_fall }),
         resume: String::new(),
     };
     // A new stream must open with a keyframe (the pipeline's first frame is one anyway).
@@ -314,6 +331,9 @@ pub async fn run(
         bail!("virtual display not found");
     }
     let mode = monitor.as_deref().and_then(gpu::display_mode);
+    // Windows HDR on the virtual display; only followed when the tablet can show HDR.
+    let hdr_on = || if req.hdr.is_some() { monitor.as_deref().and_then(gpu::hdr_state).map(|s| s.1) } else { None };
+    let hdr_was = hdr_on();
     let slots: Slots = Arc::default();
     let mut video = Some(start_video(&req, monitor.as_deref(), &sock, &dest, &slots, Packetizer::new(cipher.clone(), start.epoch), &start.key, port, input_port)?);
     video.as_ref().unwrap().pipeline.set_cursor(!start.input.hide_cursor);
@@ -490,6 +510,14 @@ pub async fn run(
                     if let Some(v) = video.take() { stop_video(v); }
                     emit(SessionEvent::AsideRestart { reason: "display mode changed".into() });
                     return Ok("display mode changed".into());
+                }
+                // Windows HDR switched on or off: restart in the other colour mode (M5.1).
+                let hdr_now = hdr_on();
+                if hdr_now.is_some() && hdr_now != hdr_was {
+                    tracing::info!("virtual display HDR {:?} -> {:?}", hdr_was, hdr_now);
+                    if let Some(v) = video.take() { stop_video(v); }
+                    emit(SessionEvent::AsideRestart { reason: "HDR switched".into() });
+                    return Ok("HDR switched".into());
                 }
             }
         }

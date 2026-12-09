@@ -39,8 +39,14 @@
 - 现在的 VDD 只有一份全局 EDID（`CustomEdid` + `user_edid.bin`），不能按虚拟屏分别设置。M5 只有一块虚拟屏，够用。按平板分配 EDID 留到 M6 的自研驱动分支。
 - 按设计文档 §8.3，EDID 只在配对或第一次开 HDR 时写，不随每次连接改。[待验证] 换 EDID 后序列号不变时，Windows 是否保留窗口布局。
 
-### 4. HDR 由 Windows 开关决定，Aside 跟随
+### 4. HDR 能力默认开启，Windows HDR 默认关闭，Aside 跟随（2026-12-09 确认）
 
+- 平板支持 HDR 时，Aside 默认就把能力报给电脑，不另设“启用 HDR”选项。
+- 不替用户打开 Windows HDR。原因：
+  - HDR 模式下 Windows 用 sRGB 曲线显示 SDR 内容，暗部比 2.2 伽马发灰，影响画画时的颜色；
+  - FP16 采集和转换更耗电脑资源，平板 HDR 模式更耗电；
+  - 办公和画画用不上。
+- 设置的显示页加“HDR”开关，直接切换虚拟屏的 Windows HDR（`DisplayConfigSetDeviceInfo`），只影响虚拟屏。平板不支持 HDR 时不显示。
 - 用户在 Windows 显示设置里给虚拟屏打开 HDR。Aside 检测到后切到 HDR 管线：采集 FP16（scRGB），GPU 上转 BT.2020 PQ 10-bit。转换用自己的着色器（`aside-media/src/hdr.rs`），D3D11 视频处理器做不了（M5.0）。
 - 平板不支持 HDR 时，Aside 不提示打开。
 - 平板端：SurfaceView 设 HDR10 dataspace（`BT2020_PQ`），把 HDR10 元数据交给 MediaCodec（`KEY_HDR_STATIC_INFO`）。
@@ -62,7 +68,7 @@
 | 阶段 | 内容 | 验证方式 |
 |---|---|---|
 | **M5.0 HDR 可行性** ✅ 2026-12-09 | VDD 打开 `HDRPlus` 后 Windows 能否给虚拟屏开 HDR；WGC 能否按 FP16 采集；NVIDIA HEVC MFT 能否编 Main10 并带 BT.2020 / PQ 标记和 HDR10 元数据；平板 MediaCodec + SurfaceView 能否按 HDR10 显示 | 一段 HDR 测试画面走通全链路：平板进入 HDR 显示，高光比 SDR 白亮 |
-| **M5.1 HDR10 全链路** | 协议：平板上报 HDR 能力（类型、峰值 / 最低亮度、解码器 profile），电脑告知当前是否 HDR；电脑检测虚拟屏 HDR 开关，切换采集格式和转换着色器；SDR / HDR 切换不断开串流；平板切 dataspace、传元数据 | Windows 打开 / 关闭 HDR，平板画面跟着切换，不断开、不偏色 |
+| **M5.1 HDR10 全链路** ✅ 2026-12-09 | 协议：平板上报 HDR 能力（类型、峰值 / 最低亮度、解码器 profile），电脑告知当前是否 HDR；电脑检测虚拟屏 HDR 开关，切换采集格式和转换着色器；SDR / HDR 切换不断开串流；平板切 dataspace、传元数据；补写母版显示器 SEI（137）；设置显示页的 HDR 开关 | Windows 打开 / 关闭 HDR，平板画面跟着切换，不断开、不偏色 |
 | **M5.2 亮度映射** | 按平板亮度生成 EDID（CTA-861 HDR 静态元数据），写入 VDD；Windows HDR 校准应用能识别正确的亮度范围 | Windows 显示的最高亮度为 1000 尼特；HDR 校准应用的测试图在平板上的裁切点正确 |
 | **M5.3 色彩准确** | 色块自动比对工具（SDR 8-bit / 10-bit、HDR）；修正发现的误差；ICC 校色流程文档；平板端“显示模式”提示（§8.2） | SDR 色块读回误差不超过 1 级（8-bit）；HDR 色块在 PQ 曲线上的误差在可接受范围内 |
 | **M5.4 Wintab** | `wintab32.dll` 提供程序（上下文、数据包队列、压感、倾斜、按键）；检测已有提供程序；设置项 | Krita（Wintab 模式）、Photoshop 旧版或 SAI 里有压感和倾斜；装了 Wacom 驱动的电脑上不安装 |
@@ -78,6 +84,13 @@
 - **平板**：解码器设 BT.2020 / ST2084 / HDR10 profile 和 `hdr-static-info` 后，SurfaceFlinger 报告 1 个 HDR 图层（3200×2136，HDR/SDR 亮度比 49）。实际看，高光比 SDR 白亮。
 - **性能**：帧率跟画面走，动态时 120–134 帧。电脑端每帧 6–9 毫秒，偶尔到 15–20 毫秒，比 SDR 高一些。M5.1 要测一下转换着色器和 FP16 拷贝各占多少，必要时改成不等 GPU 完成的异步提交。
 
+## M5.1 结果（2026-12-09）
+
+M5.0 的两个测试开关已去掉，换成协议字段（`start.hdr`、`started.hdr`，见 protocol-v1.md §5.1）。
+
+- **切换**：在设置显示页的“虚拟屏 HDR”开关或 Windows 显示设置里切换，会话进程以“HDR switched”退出，daemon 开新一轮，平板在新一轮的关键帧上重建解码器。连续切换多次不断开，SurfaceFlinger 的 HDR 图层数在 1 和 0 之间跟着变。SDR 颜色正常。
+- **元数据**：SEI 137 用虚拟屏 `IDXGIOutput6::GetDesc1` 报告的原色和亮度生成，插在每个关键帧的第一个 slice 前，`hdr_check` 确认码流里同时有 144 和 137。
+- **性能**：3200×2136 下 HDR 着色器 0.83 毫秒（SDR 视频处理器 0.61），FP16 拷贝 0.32 毫秒（BGRA 0.10），合计只多约 0.4 毫秒。实测日志里 capture→encoder 1.4–2.6 毫秒，编码 5–7 毫秒。M5.0 看到的 15–20 毫秒不是转换造成的，不改异步提交。
 ## 待定
 
 - 4:4:4（拆两路 4:2:0）是否值得做，M5 之后再评估。

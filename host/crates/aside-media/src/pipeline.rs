@@ -30,6 +30,8 @@ pub struct VideoParams {
     pub full_range: bool,
     /// HEVC Main10 from P010 (fewer colour bands); ignored for H.264.
     pub ten_bit: bool,
+    /// Stream HDR10 with this metadata (HEVC only; the display must be in Windows HDR mode).
+    pub hdr: Option<Hdr10>,
 }
 
 pub struct EncodedFrame {
@@ -197,9 +199,8 @@ fn run(
 
     let (cw, ch) = Capture::item_size(mon.hmonitor)?;
     let (ow, oh) = (p.width & !1, p.height & !1);
-    // M5.0 test switch: ASIDE_HDR=1 captures FP16 and encodes HDR10 (HEVC only). The tablet
-    // must be told separately (`setprop debug.aside.hdr 1`) until M5.1 puts it in the protocol.
-    let hdr = p.codec == Codec::Hevc && std::env::var("ASIDE_HDR").map(|v| v == "1").unwrap_or(false);
+    // HDR10 (M5.1): FP16 capture, our PQ shader, HEVC Main10 with HDR metadata.
+    let hdr = p.codec == Codec::Hevc && p.hdr.is_some();
     let ring = Arc::new(Shared(BgraRing::with_format(&dev, cw, ch, 4, hdr)?));
     let mut nv12 = Vec::new();
     let ten_bit = (p.ten_bit || hdr) && p.codec == Codec::Hevc;
@@ -213,7 +214,7 @@ fn run(
     } else {
         Conv::Sdr(Converter::new(&dev, &ctx, cw, ch, ow, oh, p.fps, range, &ring.0.tex, &nv12)?)
     };
-    let meta = hdr.then_some(Hdr10 { max_nits: 1000, min_nits_x10000: 7000, max_cll: 1000, max_fall: 400 });
+    let meta = p.hdr.filter(|_| hdr);
     let mut enc = Encoder::new(&dev, adapter.luid, p.codec, ow, oh, p.fps, p.bitrate_kbps * 1000, p.full_range, ten_bit, meta)?;
 
     let (tx, rx) = mpsc::channel();

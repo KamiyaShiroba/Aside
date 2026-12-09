@@ -418,7 +418,7 @@ impl NvHttp {
                         paired_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0).to_string(),
                         // Pairing needs the PIN typed on this PC, i.e. the user is here.
                         trusted: true,
-                        block_input: false,
+                        block_input: false, hdr: false,
                     };
                     if let Err(e) = self.clients.add(rec) {
                         tracing::error!("saving paired client failed: {e}");

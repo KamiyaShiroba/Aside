@@ -203,16 +203,16 @@ impl Decoder for MediaCodecDecoder {
             // Colour (design §8.2): what the PC encodes - BT.709, SDR, limited or full range.
             // The decoder tags its output buffers with it, so the system's colour management maps
             // the picture into the screen's gamut instead of stretching it (wide-gamut panels).
-            // M5.0 test hook: `adb shell setprop debug.aside.hdr 1` treats the stream as HDR10
-            // (the PC side is ASIDE_HDR=1). The protocol will carry this in M5.1.
-            let hdr = self.hevc && crate::stream::debug_prop(c"debug.aside.hdr") == 1;
-            if hdr {
+            // HDR10 stream (M5.1): BT.2020 / PQ, with the PC's metadata, so the system switches
+            // the screen to HDR for this layer and tone-maps with the right range.
+            if let Some(h) = info.hdr.filter(|_| self.hevc) {
                 AMediaFormat_setInt32(f, cs("color-standard").as_ptr(), 6); // COLOR_STANDARD_BT2020
                 AMediaFormat_setInt32(f, cs("color-transfer").as_ptr(), 6); // COLOR_TRANSFER_ST2084
                 AMediaFormat_setInt32(f, cs("color-range").as_ptr(), 2);
                 AMediaFormat_setInt32(f, cs("profile").as_ptr(), 0x1000); // HEVCProfileMain10HDR10
-                let info = hdr_static_info(1000, 7000, 1000, 400);
-                AMediaFormat_setBuffer(f, cs("hdr-static-info").as_ptr(), info.as_ptr().cast(), info.len());
+                let clamp = |v: u32| v.min(u16::MAX as u32) as u16;
+                let meta = hdr_static_info(clamp(h.max_nits), (h.min_nits * 10000.0).round().clamp(0.0, 65535.0) as u16, clamp(h.max_cll), clamp(h.max_fall));
+                AMediaFormat_setBuffer(f, cs("hdr-static-info").as_ptr(), meta.as_ptr().cast(), meta.len());
             } else {
                 AMediaFormat_setInt32(f, cs("color-standard").as_ptr(), 1); // COLOR_STANDARD_BT709
                 AMediaFormat_setInt32(f, cs("color-transfer").as_ptr(), 3); // COLOR_TRANSFER_SDR_VIDEO

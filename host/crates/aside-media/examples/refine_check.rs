@@ -85,7 +85,7 @@ fn main() -> anyhow::Result<()> {
     let log: Arc<Mutex<Vec<(f64, FrameKind, usize, bool, f64)>>> = Default::default();
     let l = log.clone();
     let pipe = VideoPipeline::start(
-        VideoParams { monitor, width: std::env::var("ASIDE_W").ok().and_then(|v| v.parse().ok()).unwrap_or(1920), height: std::env::var("ASIDE_H").ok().and_then(|v| v.parse().ok()).unwrap_or(1080), fps: 60, bitrate_kbps: std::env::var("ASIDE_KBPS").ok().and_then(|v| v.parse().ok()).unwrap_or(16000), codec: Codec::Hevc, full_range: false, ten_bit: false },
+        VideoParams { monitor, width: std::env::var("ASIDE_W").ok().and_then(|v| v.parse().ok()).unwrap_or(1920), height: std::env::var("ASIDE_H").ok().and_then(|v| v.parse().ok()).unwrap_or(1080), fps: 60, bitrate_kbps: std::env::var("ASIDE_KBPS").ok().and_then(|v| v.parse().ok()).unwrap_or(16000), codec: Codec::Hevc, full_range: false, ten_bit: false, hdr: None },
         move |f| l.lock().unwrap().push((t0.elapsed().as_secs_f64(), f.kind, f.data.len(), f.keyframe, (f.encoded_at - f.captured_at) as f64 / 10_000.0)),
     )?;
     while moving.load(Ordering::Relaxed) {

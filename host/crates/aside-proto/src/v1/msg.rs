@@ -190,6 +190,34 @@ pub struct StartRequest {
     /// rate (kbps); the tablet measures what arrives and picks a starting bitrate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe_kbps: Option<u32>,
+    /// The tablet can show HDR10 (M5.1): its screen does and its HEVC decoder has Main10 HDR10.
+    /// The PC streams HDR10 while Windows HDR is on for the virtual display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr: Option<HdrCaps>,
+}
+
+/// The tablet screen's HDR luminance (Android `Display.HdrCapabilities`), nits.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HdrCaps {
+    pub max_nits: f32,
+    #[serde(default)]
+    pub max_avg_nits: f32,
+    #[serde(default)]
+    pub min_nits: f32,
+}
+
+/// HDR10 stream metadata (M5.1): the luminance Windows renders the virtual display for, also in
+/// the bitstream's SEI. The tablet hands it to its decoder (`hdr-static-info`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HdrInfo {
+    /// Mastering display peak and black, nits.
+    pub max_nits: u32,
+    pub min_nits: f32,
+    /// Content light level: brightest pixel and brightest frame average, nits.
+    pub max_cll: u32,
+    pub max_fall: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -210,11 +238,14 @@ pub struct StreamInfo {
     /// AES-128-GCM session key, base64.
     pub key: String,
     pub epoch: u16,
-    /// 8 or 10 (HEVC Main10). Colour is always BT.709; `fullRange` false = limited (16-235).
+    /// 8 or 10 (HEVC Main10). Colour is BT.709 SDR unless `hdr`; `fullRange` false = limited (16-235).
     #[serde(default = "eight")]
     pub bit_depth: u8,
     #[serde(default)]
     pub full_range: bool,
+    /// Set: the stream is HDR10 (BT.2020, PQ, 10-bit, limited range).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr: Option<HdrInfo>,
     /// Resume token (only in `started`; send it in `resume` to take the session over from
     /// another connection). Secret: travels over TLS only.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -280,7 +311,7 @@ mod tests {
         assert_eq!(s, r#"{"t":"hello","proto":1,"app":"0.1.0","deviceId":"d","deviceName":"Pad","caps":[]}"#);
         let e: Msg = serde_json::from_str(r#"{"t":"error","code":"protoUnsupported","message":"x"}"#).unwrap();
         assert_eq!(e, Msg::Error { code: ErrorCode::ProtoUnsupported, message: "x".into() });
-        let st = Msg::Start(StartRequest { width: 3200, height: 2136, fps: 120, bitrate_kbps: 60000, codecs: vec!["hevc".into()], udp_port: 5000, view_only: false, ten_bit: false, orientation: None, probe_kbps: None });
+        let st = Msg::Start(StartRequest { width: 3200, height: 2136, fps: 120, bitrate_kbps: 60000, codecs: vec!["hevc".into()], udp_port: 5000, view_only: false, ten_bit: false, orientation: None, probe_kbps: None, hdr: None });
         let s = serde_json::to_string(&st).unwrap();
         assert!(s.starts_with(r#"{"t":"start","width":3200"#), "{s}");
         assert_eq!(serde_json::from_str::<Msg>(&s).unwrap(), st);

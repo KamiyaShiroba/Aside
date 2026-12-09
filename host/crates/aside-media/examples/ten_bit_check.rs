@@ -9,7 +9,7 @@ fn main() -> anyhow::Result<()> {
     let frames = Arc::new(Mutex::new(Vec::<(usize, bool, Vec<u8>)>::new()));
     let f2 = frames.clone();
     let p = VideoPipeline::start(
-        VideoParams { monitor, width: w & !1, height: h & !1, fps: hz, bitrate_kbps: 40_000, codec: Codec::Hevc, full_range: false, ten_bit: true },
+        VideoParams { monitor, width: w & !1, height: h & !1, fps: hz, bitrate_kbps: 40_000, codec: Codec::Hevc, full_range: false, ten_bit: true, hdr: None },
         move |f| f2.lock().unwrap().push((f.data.len(), f.keyframe, f.data.iter().take(64).copied().collect())),
     )?;
     println!("{}", p.description);

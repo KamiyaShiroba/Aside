@@ -26,6 +26,10 @@ const BARS: [f32; 8] = [0.0, 1.0, 80.0, 203.0, 400.0, 1000.0, 4000.0, -80.0];
 
 fn main() -> anyhow::Result<()> {
     let out_path = std::env::args().nth(1);
+    if let Some(name) = gpu::display_by_adapter_string("Virtual Display Driver") {
+        println!("virtual display {name}: HDR (supported, on) = {:?}", gpu::hdr_state(&name));
+        println!("  colour from EDID: {:?}", gpu::display_color(&name));
+    }
     aside_media::encode::startup()?;
     let (adapters, monitors) = gpu::enumerate()?;
     let adapter = adapters.iter().find(|a| a.name.contains("NVIDIA")).unwrap_or(&adapters[0]);
@@ -84,8 +88,46 @@ fn main() -> anyhow::Result<()> {
         println!("{i:>3} {:>12} {yy:>4}  ({expect:>4})      {:>4} {:>4}", if nits < 0.0 { "red 80".into() } else { format!("{nits}") }, uv[c], uv[c + 1]);
     }
 
+    // --- timing at the tablet's size: HDR shader vs the SDR video processor
+    {
+        let (tw, th) = (3200, 2136);
+        let bind = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
+        let f16src = create_texture(&dev, tw, th, DXGI_FORMAT_R16G16B16A16_FLOAT, bind)?;
+        let bgra = create_texture(&dev, tw, th, DXGI_FORMAT_B8G8R8A8_UNORM, bind)?;
+        let out = create_texture(&dev, tw, th, DXGI_FORMAT_P010, D3D11_BIND_RENDER_TARGET.0 as u32)?;
+        let hc = HdrConverter::new(&dev, &ctx, tw, th, tw, th, std::slice::from_ref(&f16src), std::slice::from_ref(&out))?;
+        let sc = aside_media::convert::Converter::new(&dev, &ctx, tw, th, tw, th, 60, aside_media::convert::Range::Limited, std::slice::from_ref(&bgra), std::slice::from_ref(&out))?;
+        let time = |f: &dyn Fn() -> windows::core::Result<()>| -> anyhow::Result<f64> {
+            for _ in 0..10 { f()?; }
+            let t = Instant::now();
+            for _ in 0..200 { f()?; }
+            Ok(t.elapsed().as_secs_f64() * 1000.0 / 200.0)
+        };
+        let copy_f16 = create_texture(&dev, tw, th, DXGI_FORMAT_R16G16B16A16_FLOAT, bind)?;
+        let copy_bgra = create_texture(&dev, tw, th, DXGI_FORMAT_B8G8R8A8_UNORM, bind)?;
+        let q = unsafe {
+            let mut q = None;
+            dev.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut q))?;
+            q.unwrap()
+        };
+        let copy = |dst: &ID3D11Texture2D, src: &ID3D11Texture2D| -> windows::core::Result<()> {
+            unsafe {
+                ctx.CopyResource(dst, src);
+                ctx.End(&q);
+                ctx.Flush();
+                let mut done = 0i32;
+                while done == 0 {
+                    let _ = ctx.GetData(&q, Some(&mut done as *mut i32 as *mut std::ffi::c_void), 4, 0);
+                }
+            }
+            Ok(())
+        };
+        println!("{tw}x{th} per frame: HDR shader {:.2} ms, SDR video processor {:.2} ms, FP16 copy {:.2} ms, BGRA copy {:.2} ms",
+            time(&|| hc.convert(0, 0))?, time(&|| sc.convert(0, 0))?, time(&|| copy(&copy_f16, &f16src))?, time(&|| copy(&copy_bgra, &bgra))?);
+    }
+
     // --- 2. encoder
-    let meta = Hdr10 { max_nits: 1000, min_nits_x10000: 7000, max_cll: 1000, max_fall: 400 };
+    let meta = Hdr10 { max_nits: 1000, min_nits_x10000: 7000, max_cll: 1000, max_fall: 400, primaries: [[0.68, 0.32], [0.265, 0.69], [0.15, 0.06], [0.3127, 0.329]] };
     let enc = Encoder::new(&dev, adapter.luid, Codec::Hevc, W, H, 60, 20_000_000, false, true, Some(meta))?;
     println!("encoder: {}", enc.name);
     let mut out = Vec::<(bool, Vec<u8>)>::new();

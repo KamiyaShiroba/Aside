@@ -13,6 +13,7 @@ gamestream-compat = []
 [dependencies]
 aside-proto = { path = "../../crates/aside-proto" }
 aside-i18n = { path = "../../crates/aside-i18n" }
+aside-media = { path = "../../crates/aside-media" }
 anyhow.workspace = true
 tokio.workspace = true
 tracing.workspace = true

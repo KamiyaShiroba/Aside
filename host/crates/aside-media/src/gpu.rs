@@ -202,6 +202,111 @@ pub fn display_by_adapter_string(needle: &str) -> Option<String> {
     }
 }
 
+/// Display target (adapter, target id) of a GDI display name such as `\.\DISPLAY3`.
+fn display_target(device_name: &str) -> Option<(LUID, u32)> {
+    use windows::Win32::Devices::Display::*;
+    unsafe {
+        let (mut np, mut nm) = (0u32, 0u32);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).is_err() {
+            return None;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None).is_err() {
+            return None;
+        }
+        paths.truncate(np as usize);
+        paths.iter().find_map(|p| {
+            let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            name.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: p.sourceInfo.adapterId,
+                id: p.sourceInfo.id,
+            };
+            (DisplayConfigGetDeviceInfo(&mut name.header) == 0 && wide_to_string(&name.viewGdiDeviceName).eq_ignore_ascii_case(device_name))
+                .then_some((p.targetInfo.adapterId, p.targetInfo.id))
+        })
+    }
+}
+
+/// Windows HDR on a display: (supported, on). None when the display isn't found.
+pub fn hdr_state(device_name: &str) -> Option<(bool, bool)> {
+    use windows::Win32::Devices::Display::*;
+    let (adapter, id) = display_target(device_name)?;
+    unsafe {
+        let mut info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+        info.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+            size: std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
+            adapterId: adapter,
+            id,
+        };
+        if DisplayConfigGetDeviceInfo(&mut info.header) != 0 {
+            return None;
+        }
+        let v = info.Anonymous.value;
+        // bit 0 advancedColorSupported, bit 1 advancedColorEnabled, bit 3 forceDisabled
+        Some((v & 1 != 0 && v & 8 == 0, v & 2 != 0))
+    }
+}
+
+/// Turns Windows HDR on or off for a display (the same switch as in Settings > Display).
+pub fn set_hdr(device_name: &str, on: bool) -> anyhow::Result<()> {
+    use windows::Win32::Devices::Display::*;
+    let (adapter, id) = display_target(device_name).ok_or_else(|| anyhow::anyhow!("display {device_name} not found"))?;
+    unsafe {
+        let mut st = DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE::default();
+        st.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
+            size: std::mem::size_of::<DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE>() as u32,
+            adapterId: adapter,
+            id,
+        };
+        st.Anonymous.value = on as u32;
+        let r = DisplayConfigSetDeviceInfo(&st.header);
+        if r != 0 {
+            anyhow::bail!("switching HDR on {device_name} failed ({r})");
+        }
+    }
+    Ok(())
+}
+
+/// Colour volume Windows has for a display (from its EDID): primaries R, G, B, white (CIE xy)
+/// and luminance in nits.
+#[derive(Clone, Copy, Debug)]
+pub struct DisplayColor {
+    pub primaries: [[f32; 2]; 4],
+    pub min_nits: f32,
+    pub max_nits: f32,
+    pub max_full_frame_nits: f32,
+}
+
+pub fn display_color(device_name: &str) -> Option<DisplayColor> {
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut i = 0;
+        while let Ok(a) = factory.EnumAdapters1(i) {
+            let mut j = 0;
+            while let Ok(o) = a.EnumOutputs(j) {
+                if let Ok(d) = o.cast::<IDXGIOutput6>().and_then(|o6| o6.GetDesc1()) {
+                    if wide_to_string(&d.DeviceName).eq_ignore_ascii_case(device_name) {
+                        return Some(DisplayColor {
+                            primaries: [d.RedPrimary, d.GreenPrimary, d.BluePrimary, d.WhitePoint],
+                            min_nits: d.MinLuminance,
+                            max_nits: d.MaxLuminance,
+                            max_full_frame_nits: d.MaxFullFrameLuminance,
+                        });
+                    }
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
 /// QPC time in 100 ns units (same time base as WGC `SystemRelativeTime`).
 pub fn now_100ns() -> i64 {
     static FREQ: OnceLock<i64> = OnceLock::new();

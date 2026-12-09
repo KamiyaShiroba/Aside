@@ -159,6 +159,61 @@ pub struct Hdr10 {
     pub min_nits_x10000: u32,
     pub max_cll: u32,
     pub max_fall: u32,
+    /// Mastering display primaries R, G, B and white point, CIE xy.
+    pub primaries: [[f32; 2]; 4],
+}
+
+impl Hdr10 {
+    /// Prefix SEI NAL (Annex B, start code included) with the mastering display colour volume
+    /// (payload 137). The NVIDIA MFT writes the content light level SEI (144) but not this one.
+    pub fn mastering_sei(&self) -> Vec<u8> {
+        let xy = |v: f32| ((v * 50000.0).round().clamp(0.0, 50000.0) as u16).to_be_bytes();
+        let mut p = Vec::with_capacity(24);
+        // HEVC order: green, blue, red, then white point.
+        for c in [1, 2, 0, 3] {
+            p.extend_from_slice(&xy(self.primaries[c][0]));
+            p.extend_from_slice(&xy(self.primaries[c][1]));
+        }
+        p.extend_from_slice(&(self.max_nits.saturating_mul(10000)).to_be_bytes());
+        p.extend_from_slice(&self.min_nits_x10000.to_be_bytes());
+        let mut rbsp = vec![137u8, p.len() as u8];
+        rbsp.extend_from_slice(&p);
+        rbsp.push(0x80); // rbsp trailing bits
+        let mut nal = vec![0, 0, 0, 1, 39 << 1, 1]; // prefix SEI, layer 0, temporal id 1
+        let mut zeros = 0;
+        for b in rbsp {
+            if zeros >= 2 && b <= 3 {
+                nal.push(3);
+                zeros = 0;
+            }
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+            nal.push(b);
+        }
+        nal
+    }
+}
+
+/// Puts `sei` in front of the first slice of an Annex-B access unit (after VPS/SPS/PPS/SEI).
+pub fn insert_before_first_slice(data: &[u8], sei: &[u8]) -> Vec<u8> {
+    let mut i = 0;
+    while i + 4 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            let t = (data[i + 3] >> 1) & 0x3f;
+            if t < 32 {
+                // slice: back up over a 4-byte start code's leading zero
+                let at = if i > 0 && data[i - 1] == 0 { i - 1 } else { i };
+                let mut out = Vec::with_capacity(data.len() + sei.len());
+                out.extend_from_slice(&data[..at]);
+                out.extend_from_slice(sei);
+                out.extend_from_slice(&data[at..]);
+                return out;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    data.to_vec()
 }
 
 pub struct EncodedFrame {
@@ -183,6 +238,8 @@ pub struct Encoder {
     ltr_info_logged: std::cell::Cell<bool>,
     _manager: IMFDXGIDeviceManager,
     pub settings_applied: Vec<String>,
+    /// HDR10: mastering display SEI put in front of every keyframe.
+    mastering_sei: Option<Vec<u8>>,
 }
 
 pub enum Event {
@@ -343,6 +400,7 @@ impl Encoder {
                 ltr_info_logged: std::cell::Cell::new(false),
                 _manager: manager,
                 settings_applied: applied,
+                mastering_sei: hdr.map(|m| m.mastering_sei()),
             })
         }
     }
@@ -515,7 +573,12 @@ impl Encoder {
             let mut p = std::ptr::null_mut();
             let mut len = 0u32;
             buf.Lock(&mut p, None, Some(&mut len))?;
-            let data = std::slice::from_raw_parts(p, len as usize).to_vec();
+            let mut data = std::slice::from_raw_parts(p, len as usize).to_vec();
+            if keyframe {
+                if let Some(sei) = &self.mastering_sei {
+                    data = insert_before_first_slice(&data, sei);
+                }
+            }
             buf.Unlock()?;
             Ok(Some(EncodedFrame { sample_time, keyframe, data }))
         }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use aside_proto::clients::ClientStore;
-use aside_proto::daemon_api::{Device, Language, LastPaired, Pairing, Request, Response, State, PIPE_NAME};
+use aside_proto::daemon_api::{Device, HdrSwitch, Language, LastPaired, Pairing, Request, Response, State, PIPE_NAME};
 use aside_proto::settings::{Settings, SettingsStore};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
@@ -43,6 +43,16 @@ impl Api {
         );
     }
 
+    fn hdr_switch(&self) -> Option<HdrSwitch> {
+        if !self.clients.list().iter().any(|c| c.hdr) {
+            return None;
+        }
+        match aside_media::gpu::hdr_state(&virtual_display()?) {
+            Some((true, on)) => Some(HdrSwitch { on }),
+            _ => None,
+        }
+    }
+
     fn state(&self) -> State {
         let connected = self.tray.state().connected;
         let devices = self
@@ -67,6 +77,7 @@ impl Api {
             version: env!("CARGO_PKG_VERSION").to_string(),
             pairing: self.v1.pairing_view().map(|p| Pairing { qr: p.qr, code: p.code, expires_at: p.expires_at, code_usable: p.code_usable }),
             last_paired: self.v1.last_paired().map(|(name, at)| LastPaired { name, at }),
+            hdr: self.hdr_switch(),
         }
     }
 
@@ -85,6 +96,11 @@ impl Api {
             Request::SetBlockInput { id, block_input } => {
                 anyhow::ensure!(self.clients.set_block_input(&id, block_input)?, "unknown device");
                 let _ = self.sessions.send(crate::sessions::ManagerCmd::InputChanged);
+            }
+            Request::SetHdr { on } => {
+                let m = virtual_display().ok_or_else(|| anyhow::anyhow!("virtual display not found"))?;
+                aside_media::gpu::set_hdr(&m, on)?;
+                tracing::info!("virtual display HDR {} (from settings)", if on { "on" } else { "off" });
             }
             Request::StartPairing => self.v1.start_pairing(),
             Request::StopPairing => self.v1.stop_pairing(),
@@ -151,4 +167,8 @@ pub async fn serve(api: Api) -> Result<()> {
             }
         });
     }
+}
+
+fn virtual_display() -> Option<String> {
+    aside_media::gpu::display_by_adapter_string("Virtual Display Driver")
 }

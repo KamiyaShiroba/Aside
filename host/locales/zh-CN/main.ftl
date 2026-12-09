@@ -108,6 +108,8 @@ settings-device-block-input = 禁用输入
 settings-device-unpair = 取消配对
 settings-device-unpair-confirm = 取消与“{ $device }”的配对？这台设备需要重新配对才能连接。
 
+settings-hdr = 虚拟屏 HDR
+    .hint = 平板上显示 HDR 视频和游戏的高光。办公和画画时关闭，颜色更准
 settings-mouse-guard = 断开连接时，阻止鼠标移到虚拟屏
     .hint = 平板没连接时，虚拟屏仍然存在，打开后鼠标不会“丢”到看不见的屏幕上
 

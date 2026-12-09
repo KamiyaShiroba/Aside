@@ -108,6 +108,8 @@ settings-device-block-input = Block input
 settings-device-unpair = Unpair
 settings-device-unpair-confirm = Unpair "{ $device }"? It will have to pair again to connect.
 
+settings-hdr = HDR on the virtual display
+    .hint = Shows the highlights of HDR video and games on the tablet. Turn it off for work and drawing: colours are more accurate
 settings-mouse-guard = Keep the mouse off the virtual display while disconnected
     .hint = The virtual display stays when the tablet is gone; this stops the pointer from getting lost on it
 

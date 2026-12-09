@@ -26,6 +26,10 @@ pub struct PairedClient {
     /// (Was `view_only` before the tablet got its own view-only switch.)
     #[serde(default, alias = "view_only")]
     pub block_input: bool,
+    /// The tablet said it shows HDR10 when it last connected (M5.1): the settings app then
+    /// offers the virtual display's HDR switch.
+    #[serde(default)]
+    pub hdr: bool,
 }
 
 impl PairedClient {
@@ -90,6 +94,17 @@ impl ClientStore {
         let Some(c) = v.iter_mut().find(|c| c.cert_der_hex == cert_der_hex) else { return Ok(false) };
         c.trusted = trusted;
         self.save(&v)?;
+        Ok(true)
+    }
+
+    /// Records whether the device shows HDR; writes only when it changed.
+    pub fn set_hdr(&self, cert_der_hex: &str, hdr: bool) -> Result<bool> {
+        let mut v = self.clients.lock().unwrap();
+        let Some(c) = v.iter_mut().find(|c| c.cert_der_hex == cert_der_hex) else { return Ok(false) };
+        if c.hdr != hdr {
+            c.hdr = hdr;
+            self.save(&v)?;
+        }
         Ok(true)
     }
 

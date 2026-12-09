@@ -19,6 +19,8 @@ pub enum Request {
     /// Opens (or renews) the "add device" window: QR code + 6-digit code.
     StartPairing,
     StopPairing,
+    /// Windows HDR on the virtual display (M5.1).
+    SetHdr { on: bool },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -79,6 +81,16 @@ pub struct State {
     pub pairing: Option<Pairing>,
     #[serde(default)]
     pub last_paired: Option<LastPaired>,
+    /// Windows HDR on the virtual display: shown when it supports HDR and a paired tablet
+    /// shows HDR10; None hides the switch.
+    #[serde(default)]
+    pub hdr: Option<HdrSwitch>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HdrSwitch {
+    pub on: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

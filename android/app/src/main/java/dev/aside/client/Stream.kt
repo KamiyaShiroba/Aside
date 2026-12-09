@@ -103,8 +103,12 @@ fun parseStreamStats(json: String): StreamStats = runCatching {
     )
 }.getOrDefault(StreamStats())
 
-/** What this tablet can receive: native screen size, refresh rates, hardware decoders. */
-data class StreamDevice(val width: Int, val height: Int, val refreshRates: List<Int>, val codecs: List<String>, val main10: Boolean = false) {
+/**
+ * What this tablet can receive: native screen size, refresh rates, hardware decoders.
+ * [hdr]: screen luminance (max, max average, min nits) when it shows HDR10 and a hardware HEVC
+ * decoder does Main10 HDR10; null otherwise.
+ */
+data class StreamDevice(val width: Int, val height: Int, val refreshRates: List<Int>, val codecs: List<String>, val main10: Boolean = false, val hdr: FloatArray? = null) {
     val maxFps get() = refreshRates.maxOrNull() ?: 60
 
     companion object {
@@ -121,7 +125,16 @@ data class StreamDevice(val width: Int, val height: Int, val refreshRates: List<
                 .map { it.refreshRate.roundToInt() }
                 .distinct()
                 .sorted()
-            return StreamDevice(w, h, rates.ifEmpty { listOf(display.refreshRate.roundToInt()) }, hardwareCodecs(), hevcMain10())
+            return StreamDevice(w, h, rates.ifEmpty { listOf(display.refreshRate.roundToInt()) }, hardwareCodecs(), hevcProfile(android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10), hdr10(display))
+        }
+
+        @Suppress("DEPRECATION")
+        private fun hdr10(display: android.view.Display): FloatArray? {
+            val caps = display.hdrCapabilities ?: return null
+            val types = caps.supportedHdrTypes.toList() + (if (Build.VERSION.SDK_INT >= 34) display.mode.supportedHdrTypes.toList() else emptyList())
+            if (android.view.Display.HdrCapabilities.HDR_TYPE_HDR10 !in types) return null
+            if (!hevcProfile(android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10)) return null
+            return floatArrayOf(caps.desiredMaxLuminance, caps.desiredMaxAverageLuminance, caps.desiredMinLuminance)
         }
 
         /** Hardware decoders, preferred first: HEVC (better quality per bit), then H.264. */
@@ -137,11 +150,11 @@ data class StreamDevice(val width: Int, val height: Int, val refreshRates: List<
             }.ifEmpty { listOf("h264") }
         }
 
-        /** A hardware HEVC decoder that does Main10 (10-bit). */
-        private fun hevcMain10(): Boolean = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+        /** A hardware HEVC decoder that does [profile] (Main10 = 10-bit, Main10HDR10 = HDR10). */
+        private fun hevcProfile(profile: Int): Boolean = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
             !info.isEncoder && (Build.VERSION.SDK_INT < 29 || info.isHardwareAccelerated) &&
                 info.supportedTypes.any { it.equals("video/hevc", ignoreCase = true) } &&
-                runCatching { info.getCapabilitiesForType("video/hevc").profileLevels.any { it.profile == android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 } }.getOrDefault(false)
+                runCatching { info.getCapabilitiesForType("video/hevc").profileLevels.any { it.profile == profile } }.getOrDefault(false)
         }
 
         /** Default bitrate: ~0.1 bit per pixel at 60 fps, a bit more for higher rates. */

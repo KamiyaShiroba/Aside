@@ -185,6 +185,11 @@ function Shell({ state, send, error }: { state: State; send: (r: Request) => Pro
           <PairDialog open={pairing} onClose={() => setPairing(false)} state={state} send={send} />
           {page === 'display' && (
             <List>
+              {state.hdr && (
+                <Row title={t('settings-hdr')} hint={t('settings-hdr.hint')}>
+                  <Switch aria-label={t('settings-hdr')} checked={state.hdr.on} onCheckedChange={v => void send({ op: 'setHdr', on: v })} />
+                </Row>
+              )}
               <Row title={t('settings-mouse-guard')} hint={t('settings-mouse-guard.hint')}>
                 <Switch aria-label={t('settings-mouse-guard')} checked={state.settings.mouseGuard} onCheckedChange={v => set({ mouseGuard: v })} />
               </Row>

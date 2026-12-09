@@ -177,6 +177,7 @@ impl aside_proto::v1::server::HostInfo for V1Host {
                     }
                 }
             }
+            let _ = clients.set_hdr(&hex::encode(&req.cert), req.request.hdr.is_some());
             let device = clients.is_paired_cert(&req.cert).map(|c| c.name).unwrap_or(req.device_name);
             let client = SocketAddr::new(req.peer.ip(), req.request.udp_port);
             sessions
@@ -221,7 +222,7 @@ impl aside_proto::v1::server::HostInfo for V1Host {
             cert_der_hex: hex::encode(cert_der),
             paired_at: unix_now().to_string(),
             trusted: true,
-            block_input: false,
+            block_input: false, hdr: false,
         })?;
         tracing::info!("paired {device_name} ({peer}) over the Aside protocol");
         *self.last_paired.lock().unwrap() = Some((device_name.to_string(), unix_now()));

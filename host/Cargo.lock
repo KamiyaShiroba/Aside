@@ -123,6 +123,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "aside-i18n",
+ "aside-media",
  "aside-proto",
  "base64 0.22.1",
  "hex",
