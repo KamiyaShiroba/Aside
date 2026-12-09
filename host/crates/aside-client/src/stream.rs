@@ -87,6 +87,8 @@ pub struct StreamStats {
     /// fastest the tablet supports.
     pub usb_mbps: u32,
     pub usb_capable_mbps: u32,
+    /// The PC is on Wi-Fi too (M4.4 reminder).
+    pub host_wifi: bool,
     /// Bitrate adaptation (M4.3): on / off ("lock parameters"), the user's bitrate (ceiling;
     /// `bitrate_kbps` is what the PC encodes at now).
     pub adaptive: bool,
@@ -520,6 +522,7 @@ fn note_link(shared: &Shared, tls: &aside_proto::v1::client::ControlStream, addr
     st.usb = usb;
     st.usb_mbps = welcome.usb.map_or(0, |u| u.mbps);
     st.usb_capable_mbps = welcome.usb.map_or(0, |u| u.capable_mbps);
+    st.host_wifi = welcome.host_wifi;
     local
 }
 

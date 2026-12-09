@@ -17,7 +17,8 @@
     <string name="computers_not_paired">Not paired</string>
     <string name="computers_connecting">Connecting…</string>
     <string name="computers_unreachable">Can\'t connect</string>
-    <string name="computers_needs_update">Different version, update Aside</string>
+    <string name="computers_update_tablet">PC version is newer. Update Aside on this tablet</string>
+    <string name="computers_update_pc">PC version is older. Update Aside on the PC</string>
     <string name="lan_permission_title">Allow access to your local network</string>
     <string name="lan_permission_body">Needed to find and connect to PCs.</string>
     <string name="lan_permission_allow">Allow</string>
@@ -73,6 +74,8 @@
     <string name="stream_reconnecting">Reconnecting…</string>
     <string name="stream_disconnect">Disconnect</string>
     <string name="stream_wifi_24">The tablet is on 2.4 GHz Wi-Fi. Switch to 5 GHz for fewer stutters.</string>
+    <string name="stream_host_wifi">The PC is on Wi-Fi. Connect the PC by cable for fewer stutters.</string>
+    <string name="reminder_close">Close reminder</string>
     <string name="stream_back">Back</string>
     <string name="stream_retry">Try again</string>
     <string name="stream_stats_idle">Picture is still</string>

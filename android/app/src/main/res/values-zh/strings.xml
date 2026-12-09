@@ -16,7 +16,8 @@
     <string name="computers_not_paired">未配对</string>
     <string name="computers_connecting">正在连接…</string>
     <string name="computers_unreachable">无法连接</string>
-    <string name="computers_needs_update">版本不一致，需更新 Aside</string>
+    <string name="computers_update_tablet">电脑端版本较新，需更新平板端</string>
+    <string name="computers_update_pc">电脑端版本较旧，需更新电脑端</string>
     <string name="lan_permission_title">需要访问本地网络</string>
     <string name="lan_permission_body">查找和连接电脑需要此权限。</string>
     <string name="lan_permission_allow">允许</string>
@@ -72,6 +73,8 @@
     <string name="stream_reconnecting">正在重新连接…</string>
     <string name="stream_disconnect">断开</string>
     <string name="stream_wifi_24">平板连接的是 2.4 GHz Wi-Fi。改用 5 GHz 可减少卡顿。</string>
+    <string name="stream_host_wifi">电脑连接的是 Wi-Fi。电脑改用网线可减少卡顿。</string>
+    <string name="reminder_close">关闭提醒</string>
     <string name="stream_back">返回</string>
     <string name="stream_retry">重试</string>
     <string name="stream_stats_idle">画面静止</string>

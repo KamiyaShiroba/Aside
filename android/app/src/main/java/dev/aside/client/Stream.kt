@@ -35,6 +35,8 @@ data class StreamStats(
     val usb: Boolean = false,
     val usbMbps: Int = 0,
     val usbCapableMbps: Int = 0,
+    /** The PC is on Wi-Fi too (M4.4 reminder). */
+    val hostWifi: Boolean = false,
     /** Bitrate adaptation (M4.3): on, the user's bitrate (ceiling), connection quality. */
     val adaptive: Boolean = true,
     val targetKbps: Int = 0,
@@ -87,6 +89,7 @@ fun parseStreamStats(json: String): StreamStats = runCatching {
         usb = o.optBoolean("usb"),
         usbMbps = o.optInt("usbMbps"),
         usbCapableMbps = o.optInt("usbCapableMbps"),
+        hostWifi = o.optBoolean("hostWifi"),
         adaptive = o.optBoolean("adaptive", true),
         targetKbps = o.optInt("targetKbps"),
         quality = o.optString("quality", "good"),

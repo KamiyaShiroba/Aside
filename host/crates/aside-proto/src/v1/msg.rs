@@ -33,6 +33,10 @@ pub enum Msg {
         /// This connection reaches the PC through USB tethering (design §7.2).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usb: Option<UsbInfo>,
+        /// The PC itself is on Wi-Fi for this connection (M4.4: the tablet suggests a cable for
+        /// the PC).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        host_wifi: bool,
         #[serde(default)]
         caps: Vec<String>,
     },

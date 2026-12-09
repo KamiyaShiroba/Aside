@@ -301,7 +301,8 @@ private fun ComputerCard(c: Computer, onMore: () -> Unit, onClick: () -> Unit) {
                             when (c.state) {
                                 ComputerState.Connecting -> R.string.computers_connecting
                                 ComputerState.Unreachable -> R.string.computers_unreachable
-                                ComputerState.NeedsUpdate -> R.string.computers_needs_update
+                                // The PC announces its protocol version: the older side updates.
+                                ComputerState.NeedsUpdate -> if (c.host.proto > 1) R.string.computers_update_tablet else R.string.computers_update_pc
                                 ComputerState.CertChanged -> R.string.computers_cert_changed
                                 ComputerState.UnpairedByHost -> R.string.computers_unpaired_by_host
                                 ComputerState.Offline -> R.string.computers_paired

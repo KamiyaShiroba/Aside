@@ -142,6 +142,9 @@ impl aside_proto::v1::server::HostInfo for V1Host {
     fn input_blocked(&self, cert_der: &[u8]) -> bool {
         self.clients.is_paired_cert(cert_der).is_some_and(|c| c.block_input)
     }
+    fn host_wifi(&self, peer: std::net::SocketAddr) -> bool {
+        crate::usblink::wifi_for_peer(peer.ip())
+    }
     fn usb_link(&self, peer: std::net::SocketAddr) -> Option<aside_proto::v1::msg::UsbInfo> {
         crate::usblink::for_peer(peer.ip()).map(|l| aside_proto::v1::msg::UsbInfo { mbps: l.mbps, capable_mbps: l.capable_mbps })
     }

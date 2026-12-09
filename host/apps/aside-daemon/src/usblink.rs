@@ -77,6 +77,8 @@ struct Adapter {
     metric: u32,
     up: bool,
     has_gateway: bool,
+    /// IF_TYPE_IEEE80211.
+    wireless: bool,
     /// Unicast addresses with their on-link prefix length.
     addrs: Vec<(IpAddr, u8)>,
 }
@@ -128,12 +130,23 @@ fn adapters() -> Vec<Adapter> {
                 metric: ad.Ipv4Metric,
                 up: ad.OperStatus == IfOperStatusUp,
                 has_gateway: !ad.FirstGatewayAddress.is_null(),
+                wireless: ad.IfType == 71,
                 addrs,
             });
             a = ad.Next;
         }
     }
     out
+}
+
+/// The adapter that reaches `ip` is Wi-Fi (M4.4: the PC is on Wi-Fi too). Only on-link peers
+/// count; a tablet behind a router is not judged.
+pub fn wifi_for_peer(ip: IpAddr) -> bool {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    };
+    adapters().into_iter().find(|a| a.addrs.iter().any(|(local, len)| same_prefix(*local, ip, *len))).is_some_and(|a| a.wireless)
 }
 
 /// GUID name ("{...}") of the adapter whose on-link prefix contains `ip`.

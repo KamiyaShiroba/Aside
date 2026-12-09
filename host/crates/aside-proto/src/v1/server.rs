@@ -30,6 +30,10 @@ pub trait HostInfo: Send + Sync + 'static {
     /// SHA-256 fingerprint (hex) of the host certificate.
     fn fingerprint(&self) -> String;
     /// The peer reaches us over USB tethering (design §7.2); None for LAN / unknown.
+    /// The PC reaches `peer` through a Wi-Fi adapter.
+    fn host_wifi(&self, _peer: SocketAddr) -> bool {
+        false
+    }
     fn usb_link(&self, _peer: SocketAddr) -> Option<super::msg::UsbInfo> {
         None
     }
@@ -124,7 +128,7 @@ async fn handle(acceptor: tokio_rustls::TlsAcceptor, stream: tokio::net::TcpStre
     }
     let (paired, trusted) = info.client_status(&cert);
     tracing::info!("hello from {device_name} ({peer}, app {app}, id {}…): paired {paired}", &device_id.chars().take(8).collect::<String>());
-    let welcome = Msg::Welcome { proto: PROTO, host: info.version(), host_id: info.host_id(), host_name: info.host_name(), paired, trusted, input_blocked: info.input_blocked(&cert), usb: info.usb_link(peer), caps: vec![] };
+    let welcome = Msg::Welcome { proto: PROTO, host: info.version(), host_id: info.host_id(), host_name: info.host_name(), paired, trusted, input_blocked: info.input_blocked(&cert), usb: info.usb_link(peer), host_wifi: info.host_wifi(peer), caps: vec![] };
     write_msg(&mut tls, &welcome).await?;
     let client_fp = fingerprint(&cert);
     let host_fp = info.fingerprint();

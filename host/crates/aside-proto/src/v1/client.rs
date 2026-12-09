@@ -27,6 +27,8 @@ pub struct Welcome {
     pub input_blocked: bool,
     /// The PC sees this connection arrive over USB tethering.
     pub usb: Option<super::msg::UsbInfo>,
+    /// The PC is on Wi-Fi for this connection.
+    pub host_wifi: bool,
 }
 
 pub type ControlStream = tokio_rustls::client::TlsStream<TcpStream>;
@@ -43,7 +45,7 @@ pub async fn connect(addr: SocketAddr, fingerprint: &str, id: &ClientIdentity, h
     let m = Msg::Hello { proto: super::PROTO, app: hello.app.clone(), device_id: hello.device_id.clone(), device_name: hello.device_name.clone(), caps: vec![] };
     write_msg(&mut tls, &m).await?;
     match tokio::time::timeout(Duration::from_secs(5), read_msg(&mut tls)).await.context("welcome timeout")?? {
-        Some(Msg::Welcome { host, host_id, host_name, paired, trusted, input_blocked, usb, .. }) => Ok((tls, Welcome { host_version: host, host_id, host_name, paired, trusted, input_blocked, usb })),
+        Some(Msg::Welcome { host, host_id, host_name, paired, trusted, input_blocked, usb, host_wifi, .. }) => Ok((tls, Welcome { host_version: host, host_id, host_name, paired, trusted, input_blocked, usb, host_wifi })),
         Some(Msg::Error { code, message }) => bail!("host refused ({code:?}): {message}"),
         Some(other) => bail!("unexpected reply: {other:?}"),
         None => bail!("host closed the connection"),

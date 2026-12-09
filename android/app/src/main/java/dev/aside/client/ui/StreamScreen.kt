@@ -100,6 +100,8 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
     val device = remember { StreamDevice.of(activity) }
     var stats by remember { mutableStateOf(StreamStats()) }
     var showStats by rememberSaveable { mutableStateOf(false) }
+    // Link reminders closed during this stream (M4.4).
+    val dismissedReminders = remember { androidx.compose.runtime.mutableStateListOf<Reminder>() }
     // This tablet's choices for this PC (resolution %, fps cap, bitrate), applied live.
     var scale by remember { mutableIntStateOf(HostPrefs.scale(context, host.id)) }
     var fpsCap by remember { mutableIntStateOf(HostPrefs.fps(context, host.id)) }
@@ -410,11 +412,22 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
         if (showStats && stats.state == "streaming") {
             StatsPanel(stats, wifi, Modifier.align(Alignment.TopStart).padding(12.dp))
         }
-        // Design §6.2: 2.4 GHz can't carry a high-resolution stream reliably.
-        if (!stats.usb && wifi?.is24GHz == true && stats.state == "streaming" && !stats.reconnecting) {
-            Row(
-                Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp).clip(RoundedCornerShape(50)).background(Color(0xCC8A5300)).padding(horizontal = 14.dp, vertical = 8.dp),
-            ) { Text(stringResource(R.string.stream_wifi_24), color = Color.White, fontSize = 13.sp) }
+        // Link reminders (M4.4), each closable for this stream.
+        if (stats.state == "streaming" && !stats.reconnecting) {
+            val reminders = buildList {
+                // Design §6.2: 2.4 GHz can't carry a high-resolution stream reliably.
+                if (!stats.usb && wifi?.is24GHz == true) add(Reminder.WIFI_24 to R.string.stream_wifi_24)
+                if (!stats.usb && stats.hostWifi) add(Reminder.HOST_WIFI to R.string.stream_host_wifi)
+            }.filter { it.first !in dismissedReminders }
+            Column(
+                Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                for ((id, text) in reminders) {
+                    ReminderPill(stringResource(text)) { dismissedReminders.add(id) }
+                }
+            }
         }
         if (mode == InputMode.TRACKPAD && stats.state == "streaming" && !railOpen && !keyboardOpen) {
             PointerButtons(
@@ -840,6 +853,23 @@ private fun Ended(stats: StreamStats, onRetry: () -> Unit, onExit: () -> Unit) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             OutlinedButton(onClick = onExit) { Text(stringResource(R.string.stream_back)) }
             Button(onClick = onRetry) { Text(stringResource(R.string.stream_retry)) }
+        }
+    }
+}
+
+/** Link reminders (M4.4): conditions on the tablet's or the PC's side that cost smoothness. */
+private enum class Reminder { WIFI_24, HOST_WIFI }
+
+/** One reminder: amber pill with a close button; stays until closed or the condition ends. */
+@Composable
+private fun ReminderPill(text: String, onClose: () -> Unit) {
+    Row(
+        Modifier.clip(RoundedCornerShape(50)).background(Color(0xCC8A5300)).padding(start = 14.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(text, color = Color.White, fontSize = 13.sp, modifier = Modifier.padding(vertical = 8.dp))
+        androidx.compose.material3.IconButton(onClick = onClose, modifier = Modifier.size(32.dp)) {
+            androidx.compose.material3.Icon(Icons.Outlined.Close, stringResource(R.string.reminder_close), tint = Color.White, modifier = Modifier.size(16.dp))
         }
     }
 }
