@@ -100,20 +100,111 @@ fn write(xml: &str) -> Result<()> {
     std::fs::write(SETTINGS, xml).with_context(|| format!("writing {SETTINGS}"))
 }
 
-/// Makes sure `w x h @ hz` is selectable on the virtual display. Returns true if the driver
-/// had to be reloaded.
-pub fn ensure_mode(w: u32, h: u32, hz: u32) -> Result<bool> {
-    if w == 0 || h == 0 || hz == 0 {
-        return Ok(false);
+pub fn custom_edid(xml: &str) -> bool {
+    tag_values(section(xml, "options"), "CustomEdid").first().is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
+/// Sets <CustomEdid> to true (adding it to <options> if missing).
+pub fn enable_custom_edid(xml: &str) -> String {
+    let (open, close) = ("<CustomEdid>", "</CustomEdid>");
+    match (xml.find(open), xml.find(close)) {
+        (Some(s), Some(e)) if e > s => format!("{}true{}", &xml[..s + open.len()], &xml[e..]),
+        _ => match xml.find("</options>") {
+            Some(p) => format!("{}    <CustomEdid>true</CustomEdid>\n    {}", &xml[..p], &xml[p..]),
+            None => xml.replace("</vdd_settings>", "    <options>\n        <CustomEdid>true</CustomEdid>\n    </options>\n</vdd_settings>"),
+        },
     }
-    let xml = read()?;
-    if has_mode(&xml, w, h, hz) {
-        return Ok(false);
+}
+
+fn edid_path() -> std::path::PathBuf {
+    std::path::Path::new(SETTINGS).with_file_name("user_edid.bin")
+}
+
+/// GDI name of the virtual display (`\\.\DISPLAYn`); it changes when Windows sees it as new.
+pub fn display() -> Option<String> {
+    aside_media::gpu::display_by_adapter_string("Virtual Display Driver")
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Changed {
+    pub mode: bool,
+    pub edid: bool,
+    /// The virtual display's layout before an EDID change: Windows sees the display as new
+    /// afterwards and resets it, so we put it back (`restore`).
+    pub before: Option<aside_media::gpu::DisplayLayout>,
+}
+
+impl Changed {
+    pub fn any(self) -> bool {
+        self.mode || self.edid
     }
-    write(&add_mode(&xml, w, h, hz))?;
-    reload()?;
-    tracing::info!("VDD: added mode {w}x{h}@{hz} and reloaded the driver");
-    Ok(true)
+}
+
+/// Makes sure `w x h @ hz` is selectable on the virtual display and, when given, that the
+/// driver uses `edid` (M5.2). Both go into one driver reload, done only when something changed.
+pub fn ensure(w: u32, h: u32, hz: u32, edid: Option<&[u8]>) -> Result<Changed> {
+    let mut xml = read()?;
+    let mut changed = Changed::default();
+    if w > 0 && h > 0 && hz > 0 && !has_mode(&xml, w, h, hz) {
+        xml = add_mode(&xml, w, h, hz);
+        changed.mode = true;
+    }
+    if let Some(edid) = edid {
+        let path = edid_path();
+        if std::fs::read(&path).ok().as_deref() != Some(edid) {
+            std::fs::write(&path, edid).with_context(|| format!("writing {}", path.display()))?;
+            changed.edid = true;
+        }
+        if !custom_edid(&xml) {
+            xml = enable_custom_edid(&xml);
+            changed.edid = true;
+        }
+    }
+    if changed.edid {
+        changed.before = display().and_then(|d| aside_media::gpu::display_layout(&d));
+    }
+    if changed.any() {
+        write(&xml)?;
+        reload()?;
+        tracing::info!("VDD: {changed:?} for {w}x{h}@{hz}; reloaded the driver");
+    }
+    Ok(changed)
+}
+
+/// After an EDID change: waits for the virtual display to come back and puts back the layout
+/// it had (mode, position, HDR, scale). Windows treats a display with a different EDID as a
+/// new one even when the serial is the same (M5.2).
+pub async fn restore(before: aside_media::gpu::DisplayLayout) {
+    use std::time::{Duration, Instant};
+    // The driver takes a few seconds to tear down and re-create the display.
+    let start = Instant::now();
+    let mut gone = false;
+    let dev = loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        match display() {
+            None => gone = true,
+            Some(d) if gone || start.elapsed() > Duration::from_secs(6) => break Some(d),
+            Some(_) => {}
+        }
+        if start.elapsed() > Duration::from_secs(20) {
+            break None;
+        }
+    };
+    let Some(dev) = dev else {
+        tracing::warn!("VDD: the virtual display did not come back after the EDID change");
+        return;
+    };
+    // Let Windows finish setting the "new" display up before changing it.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let now = aside_media::gpu::display_layout(&dev);
+    if now == Some(before) {
+        tracing::info!("VDD: {dev} kept its layout after the EDID change");
+        return;
+    }
+    match aside_media::gpu::restore_layout(&dev, &before) {
+        Ok(()) => tracing::info!("VDD: restored {dev} from {now:?} to {before:?}"),
+        Err(e) => tracing::warn!("VDD: restoring {dev} to {before:?} failed: {e:#}"),
+    }
 }
 
 /// Makes sure the virtual display renders on `gpu` (design §4.6: same GPU as the encoder).
@@ -175,5 +266,16 @@ mod tests {
         assert_eq!(add_mode(&x, 2800, 1752, 144), x, "idempotent");
         let g = set_gpu(&x, "NVIDIA GeForce RTX 4070 Laptop GPU");
         assert_eq!(gpu_name(&g).as_deref(), Some("NVIDIA GeForce RTX 4070 Laptop GPU"));
+    }
+
+    #[test]
+    fn custom_edid_option() {
+        assert!(!custom_edid(XML));
+        let x = enable_custom_edid(XML);
+        assert!(custom_edid(&x), "{x}");
+        let off = "<vdd_settings>\n<options>\n<CustomEdid>false</CustomEdid>\n<HDRPlus>false</HDRPlus>\n</options>\n</vdd_settings>";
+        let on = enable_custom_edid(off);
+        assert!(custom_edid(&on) && on.contains("<HDRPlus>false</HDRPlus>"));
+        assert_eq!(enable_custom_edid(&on), on, "idempotent");
     }
 }

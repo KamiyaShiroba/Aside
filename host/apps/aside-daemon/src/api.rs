@@ -47,7 +47,7 @@ impl Api {
         if !self.clients.list().iter().any(|c| c.hdr) {
             return None;
         }
-        match aside_media::gpu::hdr_state(&virtual_display()?) {
+        match aside_media::gpu::hdr_state(&crate::vdd::display()?) {
             Some((true, on)) => Some(HdrSwitch { on }),
             _ => None,
         }
@@ -98,7 +98,7 @@ impl Api {
                 let _ = self.sessions.send(crate::sessions::ManagerCmd::InputChanged);
             }
             Request::SetHdr { on } => {
-                let m = virtual_display().ok_or_else(|| anyhow::anyhow!("virtual display not found"))?;
+                let m = crate::vdd::display().ok_or_else(|| anyhow::anyhow!("virtual display not found"))?;
                 aside_media::gpu::set_hdr(&m, on)?;
                 tracing::info!("virtual display HDR {} (from settings)", if on { "on" } else { "off" });
             }
@@ -169,6 +169,3 @@ pub async fn serve(api: Api) -> Result<()> {
     }
 }
 
-fn virtual_display() -> Option<String> {
-    aside_media::gpu::display_by_adapter_string("Virtual Display Driver")
-}

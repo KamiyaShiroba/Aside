@@ -328,14 +328,26 @@ pub async fn run(
                     // Count the tablet as connected right away: the mouse guard lifts now, not
                     // after the session process and encoder have started (~0.5 s later).
                     status.set(|s| { s.error = None; if !s.connected.contains(&device) { s.connected.push(device.clone()); } });
-                    // The tablet's native mode must be selectable on the virtual display.
-                    match crate::vdd::ensure_mode(request.width, request.height, request.fps) {
-                        Ok(true) => {
-                            status.notify(&s::s("notify-mode-added"), &s::mode_added(request.width, request.height, request.fps));
-                            tokio::time::sleep(Duration::from_secs(3)).await;
+                    // The tablet's native mode must be selectable on the virtual display, and an
+                    // HDR tablet's luminance goes into the virtual display's EDID (M5.2). Both
+                    // change only the first time, so the display flickers once.
+                    let edid = request.hdr.as_ref().map(crate::edid::for_tablet);
+                    match crate::vdd::ensure(request.width, request.height, request.fps, edid.as_deref()) {
+                        Ok(c) => {
+                            if c.mode {
+                                status.notify(&s::s("notify-mode-added"), &s::mode_added(request.width, request.height, request.fps));
+                            }
+                            if let (true, Some((max, _, _))) = (c.edid, edid.as_deref().and_then(crate::edid::luminance)) {
+                                tracing::info!("virtual display EDID set for {device}: max {max:.0} nits");
+                                status.notify(&s::s("notify-hdr-range"), &s::hdr_range(&device, max));
+                            }
+                            if let Some(before) = c.before {
+                                crate::vdd::restore(before).await;
+                            } else if c.any() {
+                                tokio::time::sleep(Duration::from_secs(3)).await;
+                            }
                         }
-                        Ok(false) => {}
-                        Err(e) => tracing::warn!("could not update the virtual display modes: {e:#}"),
+                        Err(e) => tracing::warn!("could not update the virtual display: {e:#}"),
                     }
                     let mut input = input_options(&settings, &clients, Some(&cert));
                     input.view_only = request.view_only;
@@ -599,7 +611,7 @@ pub async fn run(
         // Make the requested mode selectable on the virtual display (first time only; the
         // driver reload makes the virtual display flicker once). We never switch the mode
         // ourselves - that stays the user's choice in Windows settings (design §7.1).
-        match crate::vdd::ensure_mode(stream.width, stream.height, stream.fps) {
+        match crate::vdd::ensure(stream.width, stream.height, stream.fps, None).map(|c| c.mode) {
             Ok(true) => {
                 status.notify(&s::s("notify-mode-added"), &s::mode_added(stream.width, stream.height, stream.fps));
                 tokio::time::sleep(Duration::from_secs(3)).await;

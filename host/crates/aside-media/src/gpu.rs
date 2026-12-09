@@ -137,8 +137,6 @@ pub fn create_texture(
     }
 }
 
-/// GDI device name (e.g. `\\.\DISPLAY55`) of the first active display whose adapter
-/// description contains `needle` (e.g. "Virtual Display Driver").
 /// Current mode of a display (`\\.\DISPLAY3`): (width, height, refresh Hz).
 pub fn display_mode(device_name: &str) -> Option<(u32, u32, u32)> {
     let name: Vec<u16> = device_name.encode_utf16().chain(std::iter::once(0)).collect();
@@ -185,6 +183,8 @@ pub fn set_orientation(device_name: &str, degrees: u32) -> anyhow::Result<bool> 
     Ok(true)
 }
 
+/// GDI device name (e.g. `\\.\DISPLAY55`) of the first active display whose adapter
+/// description contains `needle` (e.g. "Virtual Display Driver").
 pub fn display_by_adapter_string(needle: &str) -> Option<String> {
     use windows::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE};
     let needle = needle.to_lowercase();
@@ -204,6 +204,11 @@ pub fn display_by_adapter_string(needle: &str) -> Option<String> {
 
 /// Display target (adapter, target id) of a GDI display name such as `\.\DISPLAY3`.
 fn display_target(device_name: &str) -> Option<(LUID, u32)> {
+    display_path(device_name).map(|p| (p.targetInfo.adapterId, p.targetInfo.id))
+}
+
+/// Active display path of a GDI display name.
+fn display_path(device_name: &str) -> Option<windows::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO> {
     use windows::Win32::Devices::Display::*;
     unsafe {
         let (mut np, mut nm) = (0u32, 0u32);
@@ -216,7 +221,7 @@ fn display_target(device_name: &str) -> Option<(LUID, u32)> {
             return None;
         }
         paths.truncate(np as usize);
-        paths.iter().find_map(|p| {
+        paths.into_iter().find(|p| {
             let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
             name.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
                 r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
@@ -224,10 +229,138 @@ fn display_target(device_name: &str) -> Option<(LUID, u32)> {
                 adapterId: p.sourceInfo.adapterId,
                 id: p.sourceInfo.id,
             };
-            (DisplayConfigGetDeviceInfo(&mut name.header) == 0 && wide_to_string(&name.viewGdiDeviceName).eq_ignore_ascii_case(device_name))
-                .then_some((p.targetInfo.adapterId, p.targetInfo.id))
+            DisplayConfigGetDeviceInfo(&mut name.header) == 0 && wide_to_string(&name.viewGdiDeviceName).eq_ignore_ascii_case(device_name)
         })
     }
+}
+
+/// Scale steps of Settings > Display > Scale (%).
+const SCALES: [u32; 12] = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+
+// Undocumented DisplayConfig types used by Settings for the display scale; the values are
+// steps relative to the recommended scale. Header ids are the path's *source*.
+#[repr(C)]
+struct DpiGet {
+    header: windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    min_rel: i32,
+    cur_rel: i32,
+    max_rel: i32,
+}
+#[repr(C)]
+struct DpiSet {
+    header: windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    rel: i32,
+}
+
+fn dpi_header(device_name: &str, ty: i32, size: usize) -> Option<windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER> {
+    use windows::Win32::Devices::Display::*;
+    let p = display_path(device_name)?;
+    Some(DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(ty),
+        size: size as u32,
+        adapterId: p.sourceInfo.adapterId,
+        id: p.sourceInfo.id,
+    })
+}
+
+/// (current, recommended) display scale in %.
+pub fn display_scale(device_name: &str) -> Option<(u32, u32)> {
+    use windows::Win32::Devices::Display::DisplayConfigGetDeviceInfo;
+    let mut g = DpiGet { header: dpi_header(device_name, -3, std::mem::size_of::<DpiGet>())?, min_rel: 0, cur_rel: 0, max_rel: 0 };
+    if unsafe { DisplayConfigGetDeviceInfo(&mut g.header) } != 0 {
+        return None;
+    }
+    // The minimum is always 100 %, so it sits -min_rel steps below the recommended scale.
+    let rec = (-g.min_rel) as usize;
+    let cur = (rec as i32 + g.cur_rel).clamp(0, SCALES.len() as i32 - 1) as usize;
+    Some((SCALES[cur], SCALES[rec.min(SCALES.len() - 1)]))
+}
+
+pub fn set_display_scale(device_name: &str, percent: u32) -> anyhow::Result<()> {
+    use windows::Win32::Devices::Display::DisplayConfigSetDeviceInfo;
+    let (_, rec) = display_scale(device_name).ok_or_else(|| anyhow::anyhow!("scale of {device_name} unknown"))?;
+    let idx = |p: u32| SCALES.iter().position(|&s| s >= p).unwrap_or(SCALES.len() - 1) as i32;
+    let header = dpi_header(device_name, -4, std::mem::size_of::<DpiSet>()).ok_or_else(|| anyhow::anyhow!("display {device_name} not found"))?;
+    let s = DpiSet { header, rel: idx(percent) - idx(rec) };
+    let r = unsafe { DisplayConfigSetDeviceInfo(&s.header) };
+    if r != 0 {
+        anyhow::bail!("setting the scale of {device_name} to {percent}% failed ({r})");
+    }
+    Ok(())
+}
+
+/// What Windows remembers per display and resets when it sees a display as new (for example
+/// after its EDID changed): mode, position, orientation, HDR switch and scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayLayout {
+    pub width: u32,
+    pub height: u32,
+    pub hz: u32,
+    pub x: i32,
+    pub y: i32,
+    pub orientation: u32,
+    pub hdr: bool,
+    pub scale: Option<u32>,
+}
+
+pub fn display_layout(device_name: &str) -> Option<DisplayLayout> {
+    let name: Vec<u16> = device_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    if !unsafe { EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool() {
+        return None;
+    }
+    let d = unsafe { dm.Anonymous1.Anonymous2 };
+    Some(DisplayLayout {
+        width: dm.dmPelsWidth,
+        height: dm.dmPelsHeight,
+        hz: dm.dmDisplayFrequency,
+        x: d.dmPosition.x,
+        y: d.dmPosition.y,
+        orientation: d.dmDisplayOrientation.0,
+        hdr: hdr_state(device_name).is_some_and(|(_, on)| on),
+        scale: display_scale(device_name).map(|(cur, _)| cur),
+    })
+}
+
+/// Puts a display back to `l`. Each part is tried on its own; the first error is returned.
+pub fn restore_layout(device_name: &str, l: &DisplayLayout) -> anyhow::Result<()> {
+    use windows::Win32::Graphics::Gdi::{
+        ChangeDisplaySettingsExW, CDS_NORESET, CDS_TYPE, CDS_UPDATEREGISTRY, DEVMODE_DISPLAY_ORIENTATION, DISP_CHANGE_SUCCESSFUL,
+        DM_DISPLAYFREQUENCY, DM_DISPLAYORIENTATION, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION,
+    };
+    let mut first: Option<anyhow::Error> = None;
+    let name: Vec<u16> = device_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    if unsafe { EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool() {
+        dm.dmPelsWidth = l.width;
+        dm.dmPelsHeight = l.height;
+        dm.dmDisplayFrequency = l.hz;
+        // Writing a union field is safe.
+        dm.Anonymous1.Anonymous2.dmPosition.x = l.x;
+        dm.Anonymous1.Anonymous2.dmPosition.y = l.y;
+        dm.Anonymous1.Anonymous2.dmDisplayOrientation = DEVMODE_DISPLAY_ORIENTATION(l.orientation);
+        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION | DM_DISPLAYORIENTATION;
+        let r = unsafe { ChangeDisplaySettingsExW(PCWSTR(name.as_ptr()), Some(&dm), None, CDS_UPDATEREGISTRY | CDS_NORESET, None) };
+        let apply = unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
+        if r != DISP_CHANGE_SUCCESSFUL || apply != DISP_CHANGE_SUCCESSFUL {
+            first.get_or_insert(anyhow::anyhow!("restoring the mode of {device_name} failed ({} / {})", r.0, apply.0));
+        }
+    } else {
+        first.get_or_insert(anyhow::anyhow!("display {device_name} not found"));
+    }
+    if hdr_state(device_name).is_some_and(|(supported, on)| supported && on != l.hdr) {
+        if let Err(e) = set_hdr(device_name, l.hdr) {
+            first.get_or_insert(e);
+        }
+    }
+    if let Some(p) = l.scale {
+        if display_scale(device_name).is_some_and(|(cur, _)| cur != p) {
+            if let Err(e) = set_display_scale(device_name, p) {
+                first.get_or_insert(e);
+            }
+        }
+    }
+    first.map_or(Ok(()), Err)
 }
 
 /// Windows HDR on a display: (supported, on). None when the display isn't found.

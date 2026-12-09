@@ -29,6 +29,7 @@ use {
 mod api;
 mod v1host;
 mod desktop;
+mod edid;
 mod sessions;
 mod strings;
 mod tray;

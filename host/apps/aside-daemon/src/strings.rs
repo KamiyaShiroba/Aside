@@ -10,6 +10,10 @@ pub fn mode_added(w: u32, h: u32, hz: u32) -> String {
     t("notify-mode-added-body", &[("mode", format!("{w}×{h} @ {hz} Hz").into())])
 }
 
+pub fn hdr_range(device: &str, max_nits: f64) -> String {
+    t("notify-hdr-range-body", &[("device", device.to_string().into()), ("nits", format!("{max_nits:.0}").into())])
+}
+
 pub fn pin_prompt(device: &str, addr: &str) -> String {
     t("dialog-pin-prompt", &[("device", device.into()), ("addr", addr.into())])
 }
