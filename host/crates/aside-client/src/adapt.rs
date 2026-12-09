@@ -24,6 +24,13 @@
 //! 20, 30 s), and trouble within 20 s of going back up does the same, so the stream doesn't
 //! saw up and down. A still picture can't fool it: the probe tests the path, not the video.
 //!
+//! Loss the link has anyway (Wi-Fi interference, not load) doesn't go away with a lower bitrate,
+//! so stepping down for it would walk the whole ladder: at 10 % random loss the stream fell
+//! from 150 Mbps @144 to 3 Mbps @30 at 75 % size (2026-12-09). After a step down for loss, if the
+//! loss stays (at least 70 % of what it was) with no queueing, that level becomes the path's own
+//! loss: only loss well above it counts, and probes may carry it. It's forgotten after 10 s
+//! without loss.
+//!
 //! Startup probe: before the first frame the PC sends a short burst at a known rate; if less
 //! gets through, the stream starts at 70 % of what arrived instead of the user's bitrate.
 
@@ -59,6 +66,14 @@ const HEADROOM: f32 = 0.9;
 const PROBE_QUEUE: Duration = Duration::from_millis(300);
 const PROBE_MS_MIN: u32 = 20;
 const PROBE_MS_MAX: u32 = 400;
+/// Loss that stays at this share of what it was after a step down didn't come from load.
+const LOSS_KEPT: f32 = 0.7;
+/// Margin over the path's own loss before loss counts again (relative, absolute).
+const LOSS_MARGIN: (f32, f32) = (1.5, 0.03);
+/// Highest loss taken as the path's own.
+const LOSS_FLOOR_MAX: f32 = 0.3;
+/// Clean time after which the path's own loss is forgotten.
+const LOSS_FORGET: Duration = Duration::from_secs(10);
 
 /// Highest bitrate a link that carried `wire_kbps` sustains at full motion.
 fn fits(wire_kbps: u32) -> u32 {
@@ -190,6 +205,13 @@ pub struct Adapt {
     pending: Option<Change>,
     /// What arrived over the last second (wire kbps): the video the probe goes on top of.
     last_recv: u32,
+    /// Loss rate of the last few seconds.
+    loss_hist: VecDeque<f32>,
+    /// Loss rate when the last step down for loss was taken.
+    loss_at_step: Option<f32>,
+    /// The path's own loss (see the module notes); 0 when none.
+    loss_floor: f32,
+    loss_clean_since: Instant,
 }
 
 impl Adapt {
@@ -222,6 +244,10 @@ impl Adapt {
             poor_until: None,
             pending: None,
             last_recv: 0,
+            loss_hist: VecDeque::new(),
+            loss_at_step: None,
+            loss_floor: 0.0,
+            loss_clean_since: now,
         }
     }
 
@@ -294,7 +320,7 @@ impl Adapt {
             return;
         }
         // The path carries the bitrate (FEC included): start as set.
-        if !self.enabled || (loss <= 0.02 && recv_kbps >= self.target) {
+        if !self.enabled || (loss <= self.probe_loss_ok() && recv_kbps >= self.target) {
             return;
         }
         // Less got through than went out: about what the path carries, minus FEC and headroom.
@@ -313,7 +339,12 @@ impl Adapt {
         if !self.enabled || !self.reduced() {
             return;
         }
-        if loss <= 0.02 && (recv_kbps + self.last_recv) as f32 >= self.target as f32 * 0.95 {
+        // On a path with its own loss, part of anything sent never arrives, however much room
+        // there is: count what was sent, not what survived (10 % loss failed every probe).
+        let keep = 1.0 - self.loss_floor.min(0.5);
+        let recv_kbps = (recv_kbps as f32 / keep) as u32;
+        let last_recv = (self.last_recv as f32 / keep) as u32;
+        if loss <= self.probe_loss_ok() && (recv_kbps + last_recv) as f32 >= self.target as f32 * 0.95 {
             // The video plus the burst reached the set bitrate: room for all of it: back to the user's settings in one step.
             let structural = self.fps_step > 0 || self.res_step > 0;
             let kind = if self.res_step > 0 { Kind::Resolution } else if self.fps_step > 0 { Kind::Fps } else { Kind::Bitrate };
@@ -338,8 +369,8 @@ impl Adapt {
             // part did, the burst and the video shared a full link and the video got less than
             // the second before: the link carries about the larger of the two. (Adding them
             // went up to 58 Mbps under a 40 Mbps limit, 2026-12-06.)
-            let all = loss <= 0.02 && recv_kbps as f32 >= sent_kbps as f32 * 0.95;
-            let carried = if all { recv_kbps + self.last_recv } else { recv_kbps.max(self.last_recv) };
+            let all = loss <= self.probe_loss_ok() && recv_kbps as f32 >= sent_kbps as f32 * 0.95;
+            let carried = if all { recv_kbps + last_recv } else { recv_kbps.max(last_recv) };
             let room = fits(carried).min(self.ceiling());
             if room as f32 > self.current as f32 * 1.1 {
                 log::info!("adapt: probe found some room, {} -> {room} kbps", self.current);
@@ -380,6 +411,20 @@ impl Adapt {
             }
         }
         v
+    }
+
+    /// Loss rate (rebuilt shards per datagram) above which a second counts as bad.
+    fn loss_limit(&self) -> f32 {
+        if self.loss_floor > 0.0 {
+            (self.loss_floor * LOSS_MARGIN.0).max(self.loss_floor + LOSS_MARGIN.1)
+        } else {
+            LOSS_BAD
+        }
+    }
+
+    /// Loss a probe may see and still count as getting through.
+    fn probe_loss_ok(&self) -> f32 {
+        0.02 + self.loss_floor * LOSS_MARGIN.0
     }
 
     fn floor(&self) -> u32 {
@@ -459,6 +504,19 @@ impl Adapt {
         };
         self.last = Some((lost, repaired, datagrams));
         let loss = if dd >= 50 { dr as f32 / dd as f32 } else { 0.0 };
+        self.loss_hist.push_back(loss);
+        while self.loss_hist.len() > 3 {
+            self.loss_hist.pop_front();
+        }
+        if loss > LOSS_BAD || dl > 0 {
+            self.loss_clean_since = now;
+        } else if now.duration_since(self.loss_clean_since) >= LOSS_FORGET && (self.loss_floor > 0.0 || self.loss_at_step.is_some()) {
+            if self.loss_floor > 0.0 {
+                log::info!("adapt: no loss for {} s, forgetting the path's own loss", LOSS_FORGET.as_secs());
+            }
+            self.loss_floor = 0.0;
+            self.loss_at_step = None;
+        }
 
         let rtt = (self.rtt_n > 0).then(|| self.rtt_sum / self.rtt_n as f32);
         if self.rtt_n > 0 {
@@ -478,7 +536,11 @@ impl Adapt {
         let settling = self.last_structural && now.duration_since(self.last_change) < Duration::from_secs(2);
         let reason = if settling {
             None
-        } else if dl >= 2 || loss > LOSS_BAD {
+        } else if self.loss_floor == 0.0 && (dl >= 2 || loss > LOSS_BAD) {
+            Some(Reason::Loss)
+        } else if self.loss_floor > 0.0 && self.loss_hist.iter().sum::<f32>() / self.loss_hist.len() as f32 > self.loss_limit() {
+            // Random loss swings a lot from second to second (6-35 % at 10 %): judge the
+            // average, not one second.
             Some(Reason::Loss)
         } else if queue > QUEUE_BAD_MS {
             Some(Reason::Delay)
@@ -509,7 +571,23 @@ impl Adapt {
         } else if nbad >= 2 && now.duration_since(self.last_change) >= gap {
             let why = self.bad.iter().rev().flatten().next().copied().unwrap_or(Reason::Loss);
             let before = (self.current, self.fps_step, self.res_step);
-            if let Some(c) = self.down(why, recv_kbps, queue) {
+            let recent = self.loss_hist.iter().sum::<f32>() / self.loss_hist.len().max(1) as f32;
+            let reference = self.loss_at_step.unwrap_or(0.0).max(self.loss_floor);
+            let kept = why == Reason::Loss && queue <= QUEUE_BAD_MS && reference > 0.0 && recent >= reference * LOSS_KEPT
+                // Twice the path's own loss is new trouble: try a step first.
+                && (self.loss_at_step.is_some() || recent <= self.loss_floor * 2.0);
+            if kept {
+                // Stepping down didn't help (or the path's own loss is known and nothing queues):
+                // the path loses this much anyway.
+                self.loss_floor = recent.max(reference).min(LOSS_FLOOR_MAX);
+                self.loss_at_step = None;
+                self.bad.clear();
+                log::info!(
+                    "adapt: loss stayed at {:.1} % after stepping down, with no queueing: taking it as the path's own loss, holding",
+                    recent * 100.0
+                );
+            } else if let Some(c) = self.down(why, recv_kbps, queue) {
+                self.loss_at_step = (why == Reason::Loss).then_some(recent);
                 // Trouble right after going back up: probe less eagerly.
                 if self.last_up.is_some_and(|t| now.duration_since(t) < Duration::from_secs(20)) {
                     self.probe_wait = (self.probe_wait * 2).min(PROBE_WAIT_MAX);
@@ -597,6 +675,35 @@ mod tests {
         a.tick(0, 0, 0, 0);
         let c = bad_seconds(&mut a, 2, &mut d, &mut r).unwrap();
         assert_eq!((c.kind, c.kbps, c.reason), (Kind::Bitrate, Some(70_000), Some(Reason::Loss)));
+    }
+
+    #[test]
+    fn loss_that_stays_after_a_step_is_held_not_chased() {
+        // 10 % loss whatever the bitrate, no queueing: one step, then hold.
+        let mut a = aged(Adapt::new(150_000, 144, 3200, 2136));
+        let (mut d, mut r) = (0, 0);
+        a.tick(0, 0, 0, 0);
+        assert!(bad_seconds(&mut a, 2, &mut d, &mut r).is_some());
+        a.last_change = Instant::now() - Duration::from_secs(10);
+        assert_eq!(bad_seconds(&mut a, 10, &mut d, &mut r), None, "no second step for loss that didn't follow the bitrate");
+        assert!(a.loss_floor >= 0.09);
+        // A probe that loses the path's 10 % still finds the room.
+        let mut b = Adapt::new(150_000, 144, 3200, 2136);
+        b.current = 105_000;
+        b.loss_floor = 0.1;
+        b.last_recv = 40_000;
+        b.awaiting = Some(Instant::now());
+        b.probe(110_000, 99_000, 0.1);
+        assert_eq!(b.pending.map(|c| c.kbps), Some(Some(150_000)));
+        // Much more loss than the path's own still counts.
+        a.last_change = Instant::now() - Duration::from_secs(10);
+        let mut got = None;
+        for _ in 0..3 {
+            d += 1000;
+            r += 300;
+            got = got.or(a.tick(0, r, d, 0).change);
+        }
+        assert!(got.is_some(), "30 % loss is well above the path's 10 %");
     }
 
     #[test]

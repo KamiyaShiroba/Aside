@@ -1,0 +1,73 @@
+# M5 计划：HDR、色彩与笔增强
+
+> 对应设计文档 §13 M5（§8 色彩准确与 HDR、§9.5 笔的 Wintab 部分）
+> 验收标准：支持 HDR 的平板上 Windows HDR 可用，亮度映射正确。
+
+## 现状（2026-12-09 实测）
+
+**平板（Xiaomi Pad 8，Android 17，骁龙平台 `sun`）**
+- 屏幕：支持 HDR10、HLG、HDR10+、杜比视界；峰值 1000 尼特，平均 1000 尼特，最低 0.7 尼特；色彩模式 0、7、9。
+- 硬件解码器（`c2.qti.*`，含 `.low_latency`）：
+  - HEVC：Main、Main10、Main10 HDR10、Main10 HDR10+；
+  - AV1：Main 8、Main 10、Main10 HDR10、HDR10+。
+  - **都没有 4:4:4**。只有软件 dav1d 支持 AV1 High（4:4:4），3200×2136 跑不到可用帧率。
+
+**电脑**
+- Windows 11 25H2。
+- 虚拟屏驱动 VDD 2024-12 版（11.30.4.434），设置里有 `HDRPlus`、`SDR10bit`、`CustomEdid`，目前都关着。
+- 采集：WGC，BGRA8。
+- 编码：Media Foundation 的 NVIDIA HEVC MFT，输入 NV12 / P010。VUI 固定为 BT.709。
+- 平板已经在声明 Main10，SDR 默认 10-bit（M3）。
+
+## 关键选择（2026-12-09 草案，待确认）
+
+### 1. 先做 HDR10，HLG / HDR10+ / 杜比视界不做
+
+- Windows HDR 输出就是 BT.2020 + PQ，对应 HDR10。平板四种都支持，HDR10 已经够用。
+- 编码用 HEVC Main10，VUI 标 BT.2020 / PQ（SMPTE 2084）/ BT.2020 矩阵，加 HDR10 静态元数据（主显示色域、MaxCLL / MaxFALL）。
+- AV1 HDR 以后再说。平板 AV1 硬解支持，但现在整条链路只用 HEVC。
+
+### 2. 4:4:4 移出 M5
+
+- 平板硬件解码器不支持 4:4:4。
+- 替代办法是把 4:4:4 拆成两路 4:2:0 编码，平板解两路再用着色器合成（类似 RDP 的 AVC444）。代价是解码量翻倍：3200×2136@144 两路约 19.7 亿像素/秒，平板 4K 解码上限约 19.9 亿像素/秒，没有余量，还要改协议和渲染。
+- 所以 M5 只保留“客户端声明 4:4:4 能力”的协议字段。拆两路的“文字清晰模式”以后单独评估。
+
+### 3. 亮度信息先用 VDD 的自定义 EDID
+
+- Windows 按显示器 EDID 里的 HDR 静态元数据块（CTA-861）做色调映射。平板上报峰值 / 最低亮度，电脑生成 EDID。
+- 现在的 VDD 只有一份全局 EDID（`CustomEdid` + `user_edid.bin`），不能按虚拟屏分别设置。M5 只有一块虚拟屏，够用。按平板分配 EDID 留到 M6 的自研驱动分支。
+- 按设计文档 §8.3，EDID 只在配对或第一次开 HDR 时写，不随每次连接改。[待验证] 换 EDID 后序列号不变时，Windows 是否保留窗口布局。
+
+### 4. HDR 由 Windows 开关决定，Aside 跟随
+
+- 用户在 Windows 显示设置里给虚拟屏打开 HDR。Aside 检测到后切到 HDR 管线：采集 FP16（scRGB），GPU 上转 BT.2020 PQ 10-bit。
+- 平板不支持 HDR 时，Aside 不提示打开。
+- 平板端：SurfaceView 设 HDR10 dataspace（`BT2020_PQ`），把 HDR10 元数据交给 MediaCodec（`KEY_HDR_STATIC_INFO`）。
+
+### 5. 色彩准确先做可重复的自动验证，再写 ICC 校色流程
+
+- 在虚拟屏上显示色块（SDR 和 HDR 各一套），平板截屏读回像素，和原值比较。这一步不需要校色仪。前提是平板截屏能拿到 SurfaceView 的内容。[待验证]
+- 链路无误差后，ICC 校色流程只写文档：校色仪对着平板测，色块显示在虚拟屏上，生成的 ICC 指定给虚拟屏。
+
+### 6. Wintab 做成可选的提供程序
+
+- 自己实现 `wintab32.dll`（Wintab 1.4 规范）。笔接触时注入鼠标，压感和倾斜走 Wintab。这样只认 Wintab 的软件也有压感，光标也不会变成四芒星（M2 记录的问题）。
+- 系统里已经有其他 Wintab 提供程序（Wacom、Huion、XP-Pen 等）时不安装，并说明原因。
+- 设置里加“笔输入方式：Windows Ink / Wintab”，默认 Windows Ink。
+- M2 已经验证：虚拟 HID 数位板驱动能同时做到箭头光标、压感和所有 Windows Ink 软件可用，效果更好，但要内核驱动签名，仍放 M6。
+
+## 阶段
+
+| 阶段 | 内容 | 验证方式 |
+|---|---|---|
+| **M5.0 HDR 可行性** | VDD 打开 `HDRPlus` 后 Windows 能否给虚拟屏开 HDR；WGC 能否按 FP16 采集；NVIDIA HEVC MFT 能否编 Main10 并带 BT.2020 / PQ 标记和 HDR10 元数据；平板 MediaCodec + SurfaceView 能否按 HDR10 显示 | 一段 HDR 测试画面走通全链路：平板进入 HDR 显示，高光比 SDR 白亮 |
+| **M5.1 HDR10 全链路** | 协议：平板上报 HDR 能力（类型、峰值 / 最低亮度、解码器 profile），电脑告知当前是否 HDR；电脑检测虚拟屏 HDR 开关，切换采集格式和转换着色器；SDR / HDR 切换不断开串流；平板切 dataspace、传元数据 | Windows 打开 / 关闭 HDR，平板画面跟着切换，不断开、不偏色 |
+| **M5.2 亮度映射** | 按平板亮度生成 EDID（CTA-861 HDR 静态元数据），写入 VDD；Windows HDR 校准应用能识别正确的亮度范围 | Windows 显示的最高亮度为 1000 尼特；HDR 校准应用的测试图在平板上的裁切点正确 |
+| **M5.3 色彩准确** | 色块自动比对工具（SDR 8-bit / 10-bit、HDR）；修正发现的误差；ICC 校色流程文档；平板端“显示模式”提示（§8.2） | SDR 色块读回误差不超过 1 级（8-bit）；HDR 色块在 PQ 曲线上的误差在可接受范围内 |
+| **M5.4 Wintab** | `wintab32.dll` 提供程序（上下文、数据包队列、压感、倾斜、按键）；检测已有提供程序；设置项 | Krita（Wintab 模式）、Photoshop 旧版或 SAI 里有压感和倾斜；装了 Wacom 驱动的电脑上不安装 |
+
+## 待定
+
+- 4:4:4（拆两路 4:2:0）是否值得做，M5 之后再评估。
+- 同一块虚拟屏被 HDR 能力不同的平板共用时 EDID 怎么办：M5 只有一块屏，按最后配对的平板写。M6 每台平板一块屏之后就不存在这个问题。

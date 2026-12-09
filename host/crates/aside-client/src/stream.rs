@@ -1016,6 +1016,8 @@ fn receive(udp: UdpSocket, decoder: Box<dyn Decoder>, shared: Arc<Shared>) {
     let mut keepalives = 0u32;
     // Startup probe being received (once per stream: later bursts aren't expected).
     let mut probe: Option<ProbeMeter> = None;
+    // Test hook: `adb shell setprop debug.aside.loss 5` drops 5 % of video datagrams on arrival.
+    let (mut sim_loss, mut sim_checked, mut sim_rng) = (debug_loss(), Instant::now(), 0x9E37_79B9u32);
 
     while !shared.stop.load(Ordering::Acquire) {
         let v = shared.keying_version.load(Ordering::Acquire);
@@ -1033,6 +1035,22 @@ fn receive(udp: UdpSocket, decoder: Box<dyn Decoder>, shared: Arc<Shared>) {
         }
         match udp.recv(&mut buf) {
             Ok(n) => {
+                if sim_checked.elapsed() >= Duration::from_secs(1) {
+                    let l = debug_loss();
+                    if l != sim_loss {
+                        log::info!("simulated loss {l} %");
+                    }
+                    sim_loss = l;
+                    sim_checked = Instant::now();
+                }
+                if sim_loss > 0 {
+                    sim_rng ^= sim_rng << 13;
+                    sim_rng ^= sim_rng >> 17;
+                    sim_rng ^= sim_rng << 5;
+                    if sim_rng % 100 < sim_loss {
+                        continue;
+                    }
+                }
                 bytes += n as u64;
                 shared.datagrams.fetch_add(1, Ordering::Relaxed);
                 // Packets of an epoch / session we've moved away from (or not yet keyed).
@@ -1252,4 +1270,17 @@ fn decode_loop(rx: std::sync::mpsc::Receiver<Queued>, mut decoder: Box<dyn Decod
             s.state = "streaming".into();
         }
     }
+}
+
+/// Percent of video datagrams to drop, from the `debug.aside.loss` system property (testing only).
+fn debug_loss() -> u32 {
+    #[cfg(target_os = "android")]
+    {
+        let mut v = [0u8; 92];
+        let n = unsafe { libc::__system_property_get(c"debug.aside.loss".as_ptr(), v.as_mut_ptr().cast()) };
+        if n > 0 {
+            return std::str::from_utf8(&v[..n as usize]).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0).min(50);
+        }
+    }
+    0
 }
