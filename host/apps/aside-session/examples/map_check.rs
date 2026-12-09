@@ -16,7 +16,7 @@ fn main() -> anyhow::Result<()> {
     aside_input::set_dpi_aware();
     let monitor = std::env::var("ASIDE_MONITOR").ok().or_else(|| gpu::display_by_adapter_string("Virtual Display Driver"));
     let pipe = VideoPipeline::start(
-        VideoParams { monitor, width: 1920, height: 1080, fps: 60, bitrate_kbps: 8000, codec: Codec::Hevc, full_range: false },
+        VideoParams { monitor, width: 1920, height: 1080, fps: 60, bitrate_kbps: 8000, codec: Codec::Hevc, full_range: false, ten_bit: false, hdr: None },
         |_| {},
     )?;
     let g = pipe.geometry;

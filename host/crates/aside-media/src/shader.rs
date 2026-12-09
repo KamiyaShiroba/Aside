@@ -1,18 +1,31 @@
-//! FP16 scRGB -> P010 BT.2020 PQ (HDR10, limited range) with scaling, on the GPU.
-//! The D3D11 video processor can't do this conversion on NVIDIA (M5.0), so it is two pixel-shader
-//! passes into the P010 planes: luma at full size, chroma at half size (average of four samples).
-//! scRGB is linear with BT.709 primaries and 1.0 = 80 nits; Windows has already placed SDR
-//! content at the SDR white level, so values are absolute and only need PQ encoding.
+//! RGB -> P010 (10-bit YCbCr 4:2:0) with scaling, in two pixel-shader passes: luma at full size,
+//! chroma at half size (average of four samples). Two modes:
+//!
+//! - **HDR10**: FP16 scRGB -> BT.2020 PQ, limited range. The D3D11 video processor can't do this
+//!   on NVIDIA (M5.0). scRGB is linear with BT.709 primaries and 1.0 = 80 nits; Windows has
+//!   already placed SDR content at the SDR white level, so values only need PQ encoding.
+//! - **SDR**: BGRA (sRGB) -> BT.709, limited or full range. NVIDIA's video processor writes P010
+//!   scaled by 1023/255 instead of 4 (neutral chroma 514, white 944), which tints greys by 1-2
+//!   levels on the tablet (M5.3), so 10-bit SDR goes through here too. 8-bit NV12 stays on the
+//!   video processor, which gets it right.
 
 use std::ffi::c_void;
 
 use windows::core::{s, Result, PCSTR};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D11_SRV_DIMENSION_TEXTURE2D, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
+use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D11_SRV_DIMENSION_TEXTURE2D, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SHADER_MACRO};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::convert::fit_rect;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mode {
+    /// FP16 scRGB in, BT.2020 PQ limited range out.
+    Hdr10,
+    /// BGRA8 sRGB in, BT.709 out.
+    Sdr { full_range: bool },
+}
 
 const HLSL: &str = r#"
 Texture2D<float4> src : register(t0);
@@ -23,6 +36,8 @@ V vs(uint id : SV_VertexID) {
     V o; float2 t = float2((id << 1) & 2, id & 2);
     o.uv = t; o.pos = float4(t * float2(2, -2) + float2(-1, 1), 0, 1); return o;
 }
+// 10-bit code k is stored in the top bits of a 16-bit UNORM: k * 64 / 65535.
+#ifdef HDR10
 static const float3x3 to2020 = {
     0.6274040, 0.3292820, 0.0433136,
     0.0690970, 0.9195400, 0.0113612,
@@ -31,13 +46,25 @@ float3 pq(float3 nits) {
     float3 y = pow(saturate(nits / 10000.0), 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
 }
-// 10-bit limited-range code k, stored in the top bits of a 16-bit UNORM: k * 64 / 65535.
 float3 ycbcr(float3 rgb) {
     float3 e = pq(max(mul(to2020, rgb), 0) * 80.0);
     float y = dot(e, float3(0.2627, 0.6780, 0.0593));
     float3 k = float3(64 + 876 * y, 512 + 896 * (e.b - y) / 1.8814, 512 + 896 * (e.r - y) / 1.4746);
     return round(k) * (64.0 / 65535.0);
 }
+#else
+// The input is already sRGB-encoded (R'G'B'); the BT.709 matrix applies to it directly.
+float3 ycbcr(float3 e) {
+    float y = dot(e, float3(0.2126, 0.7152, 0.0722));
+    float cb = (e.b - y) / 1.8556, cr = (e.r - y) / 1.5748;
+#ifdef FULL
+    float3 k = float3(1023 * y, 512 + 1023 * cb, 512 + 1023 * cr);
+#else
+    float3 k = float3(64 + 876 * y, 512 + 896 * cb, 512 + 896 * cr);
+#endif
+    return clamp(round(k), 0, 1023) * (64.0 / 65535.0);
+}
+#endif
 float ps_y(V i) : SV_Target { return ycbcr(src.Sample(smp, i.uv).rgb).x; }
 float2 ps_uv(V i) : SV_Target {
     float2 d = texel * 0.5;
@@ -49,7 +76,8 @@ float2 ps_uv(V i) : SV_Target {
 }
 "#;
 
-pub struct HdrConverter {
+pub struct ShaderConverter {
+    mode: Mode,
     ctx: ID3D11DeviceContext,
     vs: ID3D11VertexShader,
     ps_y: ID3D11PixelShader,
@@ -63,15 +91,22 @@ pub struct HdrConverter {
     query: ID3D11Query,
 }
 
-fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
+fn compile(mode: Mode, entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
+    let mut defines = Vec::new();
+    match mode {
+        Mode::Hdr10 => defines.push(D3D_SHADER_MACRO { Name: s!("HDR10"), Definition: s!("1") }),
+        Mode::Sdr { full_range: true } => defines.push(D3D_SHADER_MACRO { Name: s!("FULL"), Definition: s!("1") }),
+        Mode::Sdr { full_range: false } => {}
+    }
+    defines.push(D3D_SHADER_MACRO::default());
     unsafe {
         let mut code = None;
         let mut errors = None;
-        let r = D3DCompile(HLSL.as_ptr().cast(), HLSL.len(), None, None, None, entry, target, 0, 0, &mut code, Some(&mut errors));
+        let r = D3DCompile(HLSL.as_ptr().cast(), HLSL.len(), None, Some(defines.as_ptr()), None, entry, target, 0, 0, &mut code, Some(&mut errors));
         if let Err(e) = r {
             if let Some(b) = errors {
                 let msg = std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize());
-                tracing::error!("HDR shader: {}", String::from_utf8_lossy(msg));
+                tracing::error!("{mode:?} shader: {}", String::from_utf8_lossy(msg));
             }
             return Err(e);
         }
@@ -83,12 +118,14 @@ fn bytes(b: &ID3DBlob) -> &[u8] {
     unsafe { std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()) }
 }
 
-impl HdrConverter {
-    /// `inputs`: R16G16B16A16_FLOAT with SHADER_RESOURCE; `outputs`: P010 with RENDER_TARGET.
+impl ShaderConverter {
+    /// `inputs`: R16G16B16A16_FLOAT (HDR10) or B8G8R8A8_UNORM (SDR) with SHADER_RESOURCE;
+    /// `outputs`: P010 with RENDER_TARGET.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         dev: &ID3D11Device,
         ctx: &ID3D11DeviceContext,
+        mode: Mode,
         in_w: u32,
         in_h: u32,
         out_w: u32,
@@ -97,9 +134,9 @@ impl HdrConverter {
         outputs: &[ID3D11Texture2D],
     ) -> Result<Self> {
         unsafe {
-            let vsb = compile(s!("vs"), s!("vs_5_0"))?;
-            let pyb = compile(s!("ps_y"), s!("ps_5_0"))?;
-            let puvb = compile(s!("ps_uv"), s!("ps_5_0"))?;
+            let vsb = compile(mode, s!("vs"), s!("vs_5_0"))?;
+            let pyb = compile(mode, s!("ps_y"), s!("ps_5_0"))?;
+            let puvb = compile(mode, s!("ps_uv"), s!("ps_5_0"))?;
             let (mut vs, mut ps_y, mut ps_uv) = (None, None, None);
             dev.CreateVertexShader(bytes(&vsb), None, Some(&mut vs))?;
             dev.CreatePixelShader(bytes(&pyb), None, Some(&mut ps_y))?;
@@ -127,7 +164,7 @@ impl HdrConverter {
             let mut srvs = Vec::new();
             for t in inputs {
                 let d = D3D11_SHADER_RESOURCE_VIEW_DESC {
-                    Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    Format: if mode == Mode::Hdr10 { DXGI_FORMAT_R16G16B16A16_FLOAT } else { DXGI_FORMAT_B8G8R8A8_UNORM },
                     ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
                     Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 } },
                 };
@@ -152,6 +189,7 @@ impl HdrConverter {
             let mut query = None;
             dev.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut query))?;
             Ok(Self {
+                mode,
                 ctx: ctx.clone(),
                 vs: vs.unwrap(),
                 ps_y: ps_y.unwrap(),
@@ -171,8 +209,9 @@ impl HdrConverter {
         unsafe {
             let c = &self.ctx;
             let (y, uv) = &self.rtvs[output];
-            // PQ black: Y 64, Cb/Cr 512 (10-bit codes in the top bits).
-            c.ClearRenderTargetView(y, &[64.0 * 64.0 / 65535.0, 0.0, 0.0, 0.0]);
+            // Black bars: Y 64 (0 in full range), Cb/Cr 512 (10-bit codes in the top bits).
+            let black = if self.mode == (Mode::Sdr { full_range: true }) { 0.0 } else { 64.0 * 64.0 / 65535.0 };
+            c.ClearRenderTargetView(y, &[black, 0.0, 0.0, 0.0]);
             c.ClearRenderTargetView(uv, &[512.0 * 64.0 / 65535.0, 512.0 * 64.0 / 65535.0, 0.0, 0.0]);
             c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             c.IASetInputLayout(None);

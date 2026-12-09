@@ -714,6 +714,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "color-check"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "aside-media",
+ "png",
+ "windows 0.61.3",
+]
+
+[[package]]
 name = "combine"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"

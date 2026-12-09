@@ -1,0 +1,22 @@
+[package]
+name = "color-check"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "M5.3: shows colour patches on the virtual display, reads them back from a tablet screenshot (adb) and reports the error"
+
+[dependencies]
+anyhow = { workspace = true }
+aside-media = { path = "../../crates/aside-media" }
+png = "0.18"
+
+[dependencies.windows]
+version = "0.61.3"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+]

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aside_media::capture::{BgraRing, Capture};
-use aside_media::hdr::HdrConverter;
+use aside_media::shader::{Mode, ShaderConverter};
 use aside_media::encode::{Encoder, Event, Hdr10};
 use aside_media::gpu::{self, create_texture, Shared};
 use aside_media::Codec;
@@ -75,7 +75,7 @@ fn main() -> anyhow::Result<()> {
     }
     unsafe { ctx.UpdateSubresource(&src, 0, None, pixels.as_ptr().cast(), W * 8, 0) };
     let p010 = create_texture(&dev, W, H, DXGI_FORMAT_P010, D3D11_BIND_RENDER_TARGET.0 as u32)?;
-    let conv = HdrConverter::new(&dev, &ctx, W, H, W, H, std::slice::from_ref(&src), std::slice::from_ref(&p010))?;
+    let conv = ShaderConverter::new(&dev, &ctx, Mode::Hdr10, W, H, W, H, std::slice::from_ref(&src), std::slice::from_ref(&p010))?;
     conv.convert(0, 0)?;
     let (y, uv) = read_p010(&dev, &ctx, &p010)?;
     println!("bar        nits   Y  (PQ expect)   Cb   Cr");
@@ -95,7 +95,7 @@ fn main() -> anyhow::Result<()> {
         let f16src = create_texture(&dev, tw, th, DXGI_FORMAT_R16G16B16A16_FLOAT, bind)?;
         let bgra = create_texture(&dev, tw, th, DXGI_FORMAT_B8G8R8A8_UNORM, bind)?;
         let out = create_texture(&dev, tw, th, DXGI_FORMAT_P010, D3D11_BIND_RENDER_TARGET.0 as u32)?;
-        let hc = HdrConverter::new(&dev, &ctx, tw, th, tw, th, std::slice::from_ref(&f16src), std::slice::from_ref(&out))?;
+        let hc = ShaderConverter::new(&dev, &ctx, Mode::Hdr10, tw, th, tw, th, std::slice::from_ref(&f16src), std::slice::from_ref(&out))?;
         let sc = aside_media::convert::Converter::new(&dev, &ctx, tw, th, tw, th, 60, aside_media::convert::Range::Limited, std::slice::from_ref(&bgra), std::slice::from_ref(&out))?;
         let time = |f: &dyn Fn() -> windows::core::Result<()>| -> anyhow::Result<f64> {
             for _ in 0..10 { f()?; }

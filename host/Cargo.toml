@@ -11,6 +11,7 @@ members = [
     "apps/aside-settings",
     "tools/m0-bench",
     "tools/vdisplay-setup",
+    "tools/color-check",
 ]
 
 [workspace.package]

@@ -15,7 +15,7 @@ use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 use crate::capture::{BgraRing, Capture};
 use crate::convert::{Converter, Range};
 use crate::encode::{self, Codec, Encoder, Event, Hdr10};
-use crate::hdr::HdrConverter;
+use crate::shader::{Mode, ShaderConverter};
 use crate::gpu::{self, create_texture, now_100ns, Shared};
 
 #[derive(Clone, Debug)]
@@ -209,10 +209,13 @@ fn run(
         nv12.push(create_texture(&dev, ow, oh, yuv_format, D3D11_BIND_RENDER_TARGET.0 as u32)?);
     }
     let range = if p.full_range { Range::Full } else { Range::Limited };
+    // P010 always comes from our shader: the video processor scales it wrong (M5.3).
     let conv = if hdr {
-        Conv::Hdr(HdrConverter::new(&dev, &ctx, cw, ch, ow, oh, &ring.0.tex, &nv12)?)
+        Conv::Shader(ShaderConverter::new(&dev, &ctx, Mode::Hdr10, cw, ch, ow, oh, &ring.0.tex, &nv12)?)
+    } else if ten_bit {
+        Conv::Shader(ShaderConverter::new(&dev, &ctx, Mode::Sdr { full_range: p.full_range }, cw, ch, ow, oh, &ring.0.tex, &nv12)?)
     } else {
-        Conv::Sdr(Converter::new(&dev, &ctx, cw, ch, ow, oh, p.fps, range, &ring.0.tex, &nv12)?)
+        Conv::Vp(Converter::new(&dev, &ctx, cw, ch, ow, oh, p.fps, range, &ring.0.tex, &nv12)?)
     };
     let meta = p.hdr.filter(|_| hdr);
     let mut enc = Encoder::new(&dev, adapter.luid, p.codec, ow, oh, p.fps, p.bitrate_kbps * 1000, p.full_range, ten_bit, meta)?;
@@ -220,9 +223,9 @@ fn run(
     let (tx, rx) = mpsc::channel();
     let cap = Capture::start(&dev, &ctx, mon.hmonitor, ring.clone(), tx, p.fps, hdr)?;
     let desc = format!(
-        "{} {}x{} on {} -> {} {} {}x{}@{} {} kbps ({} range, {}-bit)",
+        "{} {}x{} on {} -> {} {} {}x{}@{} {} kbps ({} range, {})",
         mon.device_name, cw, ch, adapter.name, enc.name, p.codec.name(), ow, oh, p.fps, p.bitrate_kbps,
-        if p.full_range && !hdr { "full" } else { "limited" }, if hdr { "10, HDR10" } else if ten_bit { "10" } else { "8" }
+        if p.full_range && !hdr { "full" } else { "limited" }, if hdr { "10-bit HDR10" } else if ten_bit { "10-bit" } else { "8-bit" }
     );
     tracing::info!("video: {desc}");
     let fit = crate::convert::fit_rect(cw, ch, ow, oh);
@@ -444,16 +447,17 @@ fn feed(
     Ok(())
 }
 
+/// RGB -> YUV: the video processor for 8-bit SDR, our shader for P010 (10-bit SDR, HDR10).
 enum Conv {
-    Sdr(Converter),
-    Hdr(HdrConverter),
+    Vp(Converter),
+    Shader(ShaderConverter),
 }
 
 impl Conv {
     fn convert(&self, input: usize, output: usize) -> windows::core::Result<()> {
         match self {
-            Conv::Sdr(c) => c.convert(input, output),
-            Conv::Hdr(c) => c.convert(input, output),
+            Conv::Vp(c) => c.convert(input, output),
+            Conv::Shader(c) => c.convert(input, output),
         }
     }
 }
