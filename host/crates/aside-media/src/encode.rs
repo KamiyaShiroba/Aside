@@ -151,6 +151,16 @@ pub fn list_encoders(luid: LUID, codec: Codec) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// HDR10 static metadata (mastering display luminance and content light levels, in nits;
+/// the minimum in 0.0001 nits as in the SEI).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hdr10 {
+    pub max_nits: u32,
+    pub min_nits_x10000: u32,
+    pub max_cll: u32,
+    pub max_fall: u32,
+}
+
 pub struct EncodedFrame {
     pub sample_time: i64,
     pub keyframe: bool,
@@ -192,9 +202,12 @@ impl Encoder {
         bitrate_bps: u32,
         full_range: bool,
         ten_bit: bool,
+        hdr: Option<Hdr10>,
     ) -> Result<Self> {
         // 10-bit is HEVC Main10 only (H.264 High 10 has no hardware decoders on tablets).
-        let ten_bit = ten_bit && codec == Codec::Hevc;
+        // HDR10 needs Main10.
+        let hdr = hdr.filter(|_| codec == Codec::Hevc);
+        let ten_bit = (ten_bit || hdr.is_some()) && codec == Codec::Hevc;
         unsafe {
             let activates = enum_activates(luid, codec, ten_bit)?;
             let activate = activates
@@ -274,10 +287,21 @@ impl Encoder {
             out_type.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
             out_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
             out_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            // Colour signalling in the bitstream (VUI): BT.709, limited or full range.
-            let _ = out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
-            let _ = out_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
-            let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+            // Colour signalling in the bitstream (VUI): BT.709, limited or full range; HDR10 is
+            // BT.2020 primaries and matrix with the PQ (SMPTE 2084) transfer.
+            if let Some(m) = hdr {
+                let _ = out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020.0 as u32);
+                let _ = out_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084.0 as u32);
+                let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10.0 as u32);
+                let _ = out_type.SetUINT32(&MF_MT_MAX_MASTERING_LUMINANCE, m.max_nits);
+                let _ = out_type.SetUINT32(&MF_MT_MIN_MASTERING_LUMINANCE, m.min_nits_x10000);
+                let _ = out_type.SetUINT32(&MF_MT_MAX_LUMINANCE_LEVEL, m.max_cll);
+                let _ = out_type.SetUINT32(&MF_MT_MAX_FRAME_AVERAGE_LUMINANCE_LEVEL, m.max_fall);
+            } else {
+                let _ = out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+                let _ = out_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+                let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+            }
             let _ = out_type.SetUINT32(
                 &MF_MT_VIDEO_NOMINAL_RANGE,
                 if full_range { MFNominalRange_0_255.0 as u32 } else { MFNominalRange_16_235.0 as u32 },

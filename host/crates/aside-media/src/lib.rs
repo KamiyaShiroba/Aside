@@ -4,6 +4,7 @@ pub mod capture;
 pub mod convert;
 pub mod encode;
 pub mod gpu;
+pub mod hdr;
 pub mod pipeline;
 
 pub use encode::Codec;

@@ -14,7 +14,8 @@ use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
 use crate::capture::{BgraRing, Capture};
 use crate::convert::{Converter, Range};
-use crate::encode::{self, Codec, Encoder, Event};
+use crate::encode::{self, Codec, Encoder, Event, Hdr10};
+use crate::hdr::HdrConverter;
 use crate::gpu::{self, create_texture, now_100ns, Shared};
 
 #[derive(Clone, Debug)]
@@ -196,23 +197,31 @@ fn run(
 
     let (cw, ch) = Capture::item_size(mon.hmonitor)?;
     let (ow, oh) = (p.width & !1, p.height & !1);
-    let ring = Arc::new(Shared(BgraRing::new(&dev, cw, ch, 4)?));
+    // M5.0 test switch: ASIDE_HDR=1 captures FP16 and encodes HDR10 (HEVC only). The tablet
+    // must be told separately (`setprop debug.aside.hdr 1`) until M5.1 puts it in the protocol.
+    let hdr = p.codec == Codec::Hevc && std::env::var("ASIDE_HDR").map(|v| v == "1").unwrap_or(false);
+    let ring = Arc::new(Shared(BgraRing::with_format(&dev, cw, ch, 4, hdr)?));
     let mut nv12 = Vec::new();
-    let ten_bit = p.ten_bit && p.codec == Codec::Hevc;
+    let ten_bit = (p.ten_bit || hdr) && p.codec == Codec::Hevc;
     let yuv_format = if ten_bit { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 };
     for _ in 0..8 {
         nv12.push(create_texture(&dev, ow, oh, yuv_format, D3D11_BIND_RENDER_TARGET.0 as u32)?);
     }
     let range = if p.full_range { Range::Full } else { Range::Limited };
-    let conv = Converter::new(&dev, &ctx, cw, ch, ow, oh, p.fps, range, &ring.0.tex, &nv12)?;
-    let mut enc = Encoder::new(&dev, adapter.luid, p.codec, ow, oh, p.fps, p.bitrate_kbps * 1000, p.full_range, ten_bit)?;
+    let conv = if hdr {
+        Conv::Hdr(HdrConverter::new(&dev, &ctx, cw, ch, ow, oh, &ring.0.tex, &nv12)?)
+    } else {
+        Conv::Sdr(Converter::new(&dev, &ctx, cw, ch, ow, oh, p.fps, range, &ring.0.tex, &nv12)?)
+    };
+    let meta = hdr.then_some(Hdr10 { max_nits: 1000, min_nits_x10000: 7000, max_cll: 1000, max_fall: 400 });
+    let mut enc = Encoder::new(&dev, adapter.luid, p.codec, ow, oh, p.fps, p.bitrate_kbps * 1000, p.full_range, ten_bit, meta)?;
 
     let (tx, rx) = mpsc::channel();
-    let cap = Capture::start(&dev, &ctx, mon.hmonitor, ring.clone(), tx, p.fps)?;
+    let cap = Capture::start(&dev, &ctx, mon.hmonitor, ring.clone(), tx, p.fps, hdr)?;
     let desc = format!(
         "{} {}x{} on {} -> {} {} {}x{}@{} {} kbps ({} range, {}-bit)",
         mon.device_name, cw, ch, adapter.name, enc.name, p.codec.name(), ow, oh, p.fps, p.bitrate_kbps,
-        if p.full_range { "full" } else { "limited" }, if ten_bit { 10 } else { 8 }
+        if p.full_range && !hdr { "full" } else { "limited" }, if hdr { "10, HDR10" } else if ten_bit { "10" } else { "8" }
     );
     tracing::info!("video: {desc}");
     let fit = crate::convert::fit_rect(cw, ch, ow, oh);
@@ -432,4 +441,18 @@ fn feed(
     inflight.insert(sample_time, Inflight { captured_at, fed_at: now_100ns(), kind, ltr_slot: ltr_slot.map(|s| s as u8), recovery });
     enc.feed(tex, sample_time, dur)?;
     Ok(())
+}
+
+enum Conv {
+    Sdr(Converter),
+    Hdr(HdrConverter),
+}
+
+impl Conv {
+    fn convert(&self, input: usize, output: usize) -> windows::core::Result<()> {
+        match self {
+            Conv::Sdr(c) => c.convert(input, output),
+            Conv::Hdr(c) => c.convert(input, output),
+        }
+    }
 }

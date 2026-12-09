@@ -11,7 +11,7 @@ use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
@@ -26,11 +26,17 @@ pub struct BgraRing {
 
 impl BgraRing {
     pub fn new(dev: &ID3D11Device, w: u32, h: u32, n: usize) -> Result<Self> {
+        Self::with_format(dev, w, h, n, false)
+    }
+
+    /// `hdr`: FP16 scRGB textures (what WGC gives for an HDR display) instead of BGRA8.
+    pub fn with_format(dev: &ID3D11Device, w: u32, h: u32, n: usize, hdr: bool) -> Result<Self> {
+        let format = if hdr { DXGI_FORMAT_R16G16B16A16_FLOAT } else { DXGI_FORMAT_B8G8R8A8_UNORM };
         let bind = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
         let mut tex = Vec::new();
         let mut busy = Vec::new();
         for _ in 0..n {
-            tex.push(create_texture(dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, bind)?);
+            tex.push(create_texture(dev, w, h, format, bind)?);
             busy.push(AtomicBool::new(false));
         }
         Ok(Self { tex, busy })
@@ -69,12 +75,14 @@ impl Capture {
         ring: Arc<Shared<BgraRing>>,
         tx: Sender<CapturedFrame>,
         max_fps: u32,
+        hdr: bool,
     ) -> Result<Self> {
         let item = item_for_monitor(hmon)?;
         let size = item.Size()?;
+        let format = if hdr { DirectXPixelFormat::R16G16B16A16Float } else { DirectXPixelFormat::B8G8R8A8UIntNormalized };
         let dxgi: IDXGIDevice = dev.cast()?;
         let rt_dev: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&rt_dev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 4, size)?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&rt_dev, format, 4, size)?;
         let session = pool.CreateCaptureSession(&item)?;
         let _ = session.SetIsBorderRequired(false);
         let _ = session.SetIsCursorCaptureEnabled(true);

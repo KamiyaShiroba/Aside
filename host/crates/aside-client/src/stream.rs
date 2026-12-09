@@ -1274,12 +1274,17 @@ fn decode_loop(rx: std::sync::mpsc::Receiver<Queued>, mut decoder: Box<dyn Decod
 
 /// Percent of video datagrams to drop, from the `debug.aside.loss` system property (testing only).
 fn debug_loss() -> u32 {
+    debug_prop(c"debug.aside.loss").min(50)
+}
+
+/// A numeric `debug.aside.*` system property (`adb shell setprop`), 0 when unset. Testing only.
+pub(crate) fn debug_prop(_name: &std::ffi::CStr) -> u32 {
     #[cfg(target_os = "android")]
     {
         let mut v = [0u8; 92];
-        let n = unsafe { libc::__system_property_get(c"debug.aside.loss".as_ptr(), v.as_mut_ptr().cast()) };
+        let n = unsafe { libc::__system_property_get(_name.as_ptr(), v.as_mut_ptr().cast()) };
         if n > 0 {
-            return std::str::from_utf8(&v[..n as usize]).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0).min(50);
+            return std::str::from_utf8(&v[..n as usize]).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
         }
     }
     0

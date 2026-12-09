@@ -53,6 +53,7 @@ extern "C" {
     fn AMediaFormat_delete(f: *mut AMediaFormat) -> media_status_t;
     fn AMediaFormat_setString(f: *mut AMediaFormat, name: *const c_char, value: *const c_char);
     fn AMediaFormat_setInt32(f: *mut AMediaFormat, name: *const c_char, value: i32);
+    fn AMediaFormat_setBuffer(f: *mut AMediaFormat, name: *const c_char, data: *const c_void, size: usize);
     fn AMediaFormat_toString(f: *mut AMediaFormat) -> *const c_char;
 }
 
@@ -128,6 +129,18 @@ impl MediaCodecDecoder {
     }
 }
 
+/// MediaFormat `hdr-static-info` (CTA-861.3 type 1, little-endian): mastering display primaries
+/// and white point (Display P3, D65; units of 0.00002), max nits, min in 0.0001 nits, MaxCLL,
+/// MaxFALL.
+fn hdr_static_info(max_nits: u16, min_x10000: u16, max_cll: u16, max_fall: u16) -> Vec<u8> {
+    let v: [u16; 12] = [34000, 16000, 13250, 34500, 7500, 3000, 15635, 16450, max_nits, min_x10000, max_cll, max_fall];
+    let mut out = vec![0u8];
+    for x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
 fn cs(s: &str) -> CString {
     CString::new(s).unwrap()
 }
@@ -190,11 +203,23 @@ impl Decoder for MediaCodecDecoder {
             // Colour (design §8.2): what the PC encodes - BT.709, SDR, limited or full range.
             // The decoder tags its output buffers with it, so the system's colour management maps
             // the picture into the screen's gamut instead of stretching it (wide-gamut panels).
-            AMediaFormat_setInt32(f, cs("color-standard").as_ptr(), 1); // COLOR_STANDARD_BT709
-            AMediaFormat_setInt32(f, cs("color-transfer").as_ptr(), 3); // COLOR_TRANSFER_SDR_VIDEO
-            AMediaFormat_setInt32(f, cs("color-range").as_ptr(), if info.full_range { 1 } else { 2 });
-            if self.hevc && info.bit_depth == 10 {
-                AMediaFormat_setInt32(f, cs("profile").as_ptr(), 2); // HEVCProfileMain10
+            // M5.0 test hook: `adb shell setprop debug.aside.hdr 1` treats the stream as HDR10
+            // (the PC side is ASIDE_HDR=1). The protocol will carry this in M5.1.
+            let hdr = self.hevc && crate::stream::debug_prop(c"debug.aside.hdr") == 1;
+            if hdr {
+                AMediaFormat_setInt32(f, cs("color-standard").as_ptr(), 6); // COLOR_STANDARD_BT2020
+                AMediaFormat_setInt32(f, cs("color-transfer").as_ptr(), 6); // COLOR_TRANSFER_ST2084
+                AMediaFormat_setInt32(f, cs("color-range").as_ptr(), 2);
+                AMediaFormat_setInt32(f, cs("profile").as_ptr(), 0x1000); // HEVCProfileMain10HDR10
+                let info = hdr_static_info(1000, 7000, 1000, 400);
+                AMediaFormat_setBuffer(f, cs("hdr-static-info").as_ptr(), info.as_ptr().cast(), info.len());
+            } else {
+                AMediaFormat_setInt32(f, cs("color-standard").as_ptr(), 1); // COLOR_STANDARD_BT709
+                AMediaFormat_setInt32(f, cs("color-transfer").as_ptr(), 3); // COLOR_TRANSFER_SDR_VIDEO
+                AMediaFormat_setInt32(f, cs("color-range").as_ptr(), if info.full_range { 1 } else { 2 });
+                if self.hevc && info.bit_depth == 10 {
+                    AMediaFormat_setInt32(f, cs("profile").as_ptr(), 2); // HEVCProfileMain10
+                }
             }
             let desc = std::ffi::CStr::from_ptr(AMediaFormat_toString(f)).to_string_lossy().into_owned();
             let st = AMediaCodec_configure(codec.0, f, self.window.0, std::ptr::null_mut(), 0);

@@ -41,7 +41,7 @@
 
 ### 4. HDR 由 Windows 开关决定，Aside 跟随
 
-- 用户在 Windows 显示设置里给虚拟屏打开 HDR。Aside 检测到后切到 HDR 管线：采集 FP16（scRGB），GPU 上转 BT.2020 PQ 10-bit。
+- 用户在 Windows 显示设置里给虚拟屏打开 HDR。Aside 检测到后切到 HDR 管线：采集 FP16（scRGB），GPU 上转 BT.2020 PQ 10-bit。转换用自己的着色器（`aside-media/src/hdr.rs`），D3D11 视频处理器做不了（M5.0）。
 - 平板不支持 HDR 时，Aside 不提示打开。
 - 平板端：SurfaceView 设 HDR10 dataspace（`BT2020_PQ`），把 HDR10 元数据交给 MediaCodec（`KEY_HDR_STATIC_INFO`）。
 
@@ -61,11 +61,22 @@
 
 | 阶段 | 内容 | 验证方式 |
 |---|---|---|
-| **M5.0 HDR 可行性** | VDD 打开 `HDRPlus` 后 Windows 能否给虚拟屏开 HDR；WGC 能否按 FP16 采集；NVIDIA HEVC MFT 能否编 Main10 并带 BT.2020 / PQ 标记和 HDR10 元数据；平板 MediaCodec + SurfaceView 能否按 HDR10 显示 | 一段 HDR 测试画面走通全链路：平板进入 HDR 显示，高光比 SDR 白亮 |
+| **M5.0 HDR 可行性** ✅ 2026-12-09 | VDD 打开 `HDRPlus` 后 Windows 能否给虚拟屏开 HDR；WGC 能否按 FP16 采集；NVIDIA HEVC MFT 能否编 Main10 并带 BT.2020 / PQ 标记和 HDR10 元数据；平板 MediaCodec + SurfaceView 能否按 HDR10 显示 | 一段 HDR 测试画面走通全链路：平板进入 HDR 显示，高光比 SDR 白亮 |
 | **M5.1 HDR10 全链路** | 协议：平板上报 HDR 能力（类型、峰值 / 最低亮度、解码器 profile），电脑告知当前是否 HDR；电脑检测虚拟屏 HDR 开关，切换采集格式和转换着色器；SDR / HDR 切换不断开串流；平板切 dataspace、传元数据 | Windows 打开 / 关闭 HDR，平板画面跟着切换，不断开、不偏色 |
 | **M5.2 亮度映射** | 按平板亮度生成 EDID（CTA-861 HDR 静态元数据），写入 VDD；Windows HDR 校准应用能识别正确的亮度范围 | Windows 显示的最高亮度为 1000 尼特；HDR 校准应用的测试图在平板上的裁切点正确 |
 | **M5.3 色彩准确** | 色块自动比对工具（SDR 8-bit / 10-bit、HDR）；修正发现的误差；ICC 校色流程文档；平板端“显示模式”提示（§8.2） | SDR 色块读回误差不超过 1 级（8-bit）；HDR 色块在 PQ 曲线上的误差在可接受范围内 |
 | **M5.4 Wintab** | `wintab32.dll` 提供程序（上下文、数据包队列、压感、倾斜、按键）；检测已有提供程序；设置项 | Krita（Wintab 模式）、Photoshop 旧版或 SAI 里有压感和倾斜；装了 Wacom 驱动的电脑上不安装 |
+
+## M5.0 结果（2026-12-09）
+
+测试程序：`cargo run --example hdr_check -p aside-media`。端到端测试开关：电脑 `ASIDE_HDR=1`（启动 daemon 时设置），平板 `adb shell setprop debug.aside.hdr 1`。M5.1 把这两个开关换成协议字段。
+
+- **虚拟屏**：现有 VDD 不改设置，Windows 就报告它支持 HDR（`DisplayConfigGetDeviceInfo` 的 advanced color supported = 1）。`HDRPlus` 不需要打开。
+- **采集**：WGC 按 `R16G16B16A16Float` 采集正常。SDR 桌面下最大值是 1.0。
+- **颜色转换**：NVIDIA 的 D3D11 视频处理器不支持 FP16 scRGB → P010 BT.2020 PQ（`CheckVideoProcessorFormatConversion` 返回 false）。改用两遍像素着色器：亮度全尺寸，色度半尺寸取四点平均；scRGB → BT.2020 矩阵 → PQ → limited range。色条 0 / 1 / 80 / 203 / 400 / 1000 / 4000 尼特，读回的 Y 码值和 PQ 理论值逐个相同。
+- **编码**：NVIDIA HEVC MFT 输出 Main10，VUI 为 primaries 9 / transfer 16 / matrix 9，limited range。它会写内容亮度 SEI（144），**不写**母版显示器 SEI（137）。M5.1 要自己在关键帧前插入 SEI 137，平板端同时用 `hdr-static-info` 传元数据。
+- **平板**：解码器设 BT.2020 / ST2084 / HDR10 profile 和 `hdr-static-info` 后，SurfaceFlinger 报告 1 个 HDR 图层（3200×2136，HDR/SDR 亮度比 49）。实际看，高光比 SDR 白亮。
+- **性能**：帧率跟画面走，动态时 120–134 帧。电脑端每帧 6–9 毫秒，偶尔到 15–20 毫秒，比 SDR 高一些。M5.1 要测一下转换着色器和 FP16 拷贝各占多少，必要时改成不等 GPU 完成的异步提交。
 
 ## 待定
 
