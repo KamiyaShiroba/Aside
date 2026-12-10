@@ -39,4 +39,9 @@ cargo run --release -p color-check
 
 ## HDR
 
-HDR 不用 ICC。虚拟屏打开 Windows HDR 后，用 Microsoft Store 里的 “Windows HDR Calibration” 应用：按提示调到测试图刚好消失。Aside 已经把平板的峰值亮度（小米平板 8 约 1000 尼特）写进了虚拟屏的 EDID，校准应用会从这个值附近开始。
+HDR 不用 ICC，也不要对虚拟屏运行 Microsoft Store 里的 “Windows HDR Calibration” 应用：
+
+- Aside 已经把平板上报的真实亮度（小米平板 8 约 1000 / 0.7 尼特，EDID 编码为 993.5 / 0.706 尼特）和 P3 色域写进了虚拟屏的 EDID，直接用这份 EDID 即可。
+- Android / 骁龙显示管线对超过屏幕峰值的 HDR10 信号会做柔和滚降（tone-map）而不是硬裁切，校准测试图不会在真实峰值处立刻消失，容易把峰值拉超（实测会拉到 1200～1310 尼特）、把黑位拉低到 0.03 尼特，反而导致平板端再次色调映射。
+- 校准应用生成的配置文件挂在高级颜色关联列表（`ICMProfileAC`）下，在 Windows 设置里不好删除；如果已经生成并想恢复到 EDID 默认值，需要清除 `HKCU\Software\Microsoft\Windows NT\CurrentVersion\ICM\ProfileAssociations\Display\<虚拟屏项>` 下的 `ICMProfileAC`（并将 `UsePerUserProfiles` 设为 `0`），删掉 `C:\Windows\System32\spool\drivers\color\` 中对应的 `HDR 校准配置文件*.icc`，再把虚拟屏 HDR 关一次重开。
+- 开启 Windows HDR 后，普通 SDR 桌面的亮度由 **Windows 设置 > 系统 > 显示 > 选中虚拟屏（Aside）> 使用 HDR > SDR 内容亮度** 控制：0 对应 80 尼特（scRGB `1.0`），拉高会把整个普通桌面和饱和色（红、蓝）整体拉亮发白。平时办公、画画建议关闭虚拟屏 HDR。
