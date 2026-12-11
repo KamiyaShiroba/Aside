@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use aside_proto::ipc::InputOptions;
 use aside_proto::settings::{PenCursorSetting, PenInputSetting};
-use aside_input::{self as inj, Button, Pen, PenCursor, PenState, Phase, Touch, WintabPen};
+use aside_input::{self as inj, Button, DetachMouse, Pen, PenCursor, PenState, Phase, Touch, WintabPen};
 use aside_media::Geometry;
 use aside_proto::input::{parse, InputEvent, TouchEventType, MOD_ALT, MOD_CTRL, MOD_EXTENDED, MOD_SHIFT, ROT_UNKNOWN, TILT_UNKNOWN};
 
@@ -48,6 +48,7 @@ struct State {
     touch: Option<Touch>,
     pen: Option<Pen>,
     wintab: Option<WintabPen>,
+    detach: DetachMouse,
     held_keys: HashSet<u16>,
     held_buttons: HashSet<u8>,
     repeat: Option<(u16, bool, Instant)>,
@@ -96,6 +97,7 @@ fn run(rx: mpsc::Receiver<Msg>, opts: InputOptions) {
         touch: None,
         pen: None,
         wintab: (mode == PenInputSetting::Wintab).then(WintabPen::new),
+        detach: DetachMouse::new(opts.detach_touch),
         held_keys: HashSet::new(),
         held_buttons: HashSet::new(),
         repeat: None,
@@ -190,6 +192,7 @@ impl State {
             tracing::info!("input is {} (view only {}, blocked on the PC {})", if ignore { "ignored" } else { "accepted" }, o.view_only, o.block_input);
         }
         self.ignore = ignore;
+        self.detach.set_enabled(o.detach_touch);
         let scale = rel_scale(&o);
         if scale != self.rel_scale {
             tracing::info!("relative mouse speed x{scale}");
@@ -240,6 +243,7 @@ impl State {
         if let Some(w) = self.wintab.as_mut() {
             w.leave();
         }
+        self.detach.clear();
     }
 
     fn handle(&mut self, ev: InputEvent) {
@@ -307,6 +311,9 @@ impl State {
                     TouchEventType::Hover | TouchEventType::HoverLeave | TouchEventType::ButtonOnly => None,
                 };
                 if let Some(ph) = phase {
+                    if matches!(ph, Phase::Down | Phase::Move) {
+                        self.detach.before_tablet_input();
+                    }
                     t.event(pointer_id, ph, px, py, major, minor, pressure, orientation);
                 }
                 tracing::debug!("touch {event:?} id={pointer_id} n=({x:.3},{y:.3}) -> ({px},{py})");
@@ -315,6 +322,9 @@ impl State {
             }
             InputEvent::Pen { event, tool, buttons, x, y, pressure_or_distance, rotation, tilt, .. } => {
                 let Some(g) = self.geo else { return };
+                if matches!(event, TouchEventType::Hover | TouchEventType::Down | TouchEventType::Move) {
+                    self.detach.before_tablet_input();
+                }
                 if self.pen_input == PenInputSetting::Wintab {
                     let w = self.wintab.get_or_insert_with(WintabPen::new);
                     let (fx, fy) = g.map_f32(x, y);

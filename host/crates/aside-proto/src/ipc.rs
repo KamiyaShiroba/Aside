@@ -64,6 +64,10 @@ pub struct InputOptions {
     /// picture so it isn't shown twice.
     #[serde(default)]
     pub hide_cursor: bool,
+    /// Save the PC cursor position before tablet touch/pen input and restore it on the next
+    /// physical mouse movement.
+    #[serde(default)]
+    pub detach_touch: bool,
     /// The tablet's input-method page is open: watch focus and the caret (design §9.10).
     #[serde(default)]
     pub ime: bool,
@@ -96,6 +100,7 @@ impl Default for InputOptions {
             view_only: false,
             block_input: false,
             hide_cursor: false,
+            detach_touch: false,
             ime: false,
             trackpad_speed: 1.0,
             pen_cursor: Default::default(),

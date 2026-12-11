@@ -23,6 +23,10 @@ object InputPrefs {
     fun virtualMouse(context: Context) = prefs(context).getBoolean("virtualMouse", false)
     fun setVirtualMouse(context: Context, v: Boolean) = prefs(context).edit().putBoolean("virtualMouse", v).apply()
 
+    /** Touch mode (mutually exclusive with virtual mouse): restore the PC cursor on the next physical mouse move. */
+    fun detachTouch(context: Context) = prefs(context).getBoolean("detachTouch", false)
+    fun setDetachTouch(context: Context, v: Boolean) = prefs(context).edit().putBoolean("detachTouch", v).apply()
+
     /** Trackpad mode: cursor travel per finger travel (1 = the same distance on screen). */
     fun trackpadSpeed(context: Context) = prefs(context).getFloat("trackpadSpeed", 1.5f)
     fun setTrackpadSpeed(context: Context, v: Float) = prefs(context).edit().putFloat("trackpadSpeed", v).apply()

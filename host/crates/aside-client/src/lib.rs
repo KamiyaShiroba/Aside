@@ -255,6 +255,13 @@ mod jni_api {
     }
 
     #[no_mangle]
+    pub extern "system" fn Java_dev_aside_client_Native_streamDetachTouch(_env: JNIEnv, _class: JClass, on: jni::sys::jboolean) {
+        if let Some(s) = STREAM.lock().unwrap().as_ref() {
+            s.set_detach_touch(on != 0);
+        }
+    }
+
+    #[no_mangle]
     pub extern "system" fn Java_dev_aside_client_Native_streamCursorSerial(_env: JNIEnv, _class: JClass) -> jni::sys::jint {
         STREAM.lock().unwrap().as_ref().map(|s| s.cursor_serial() as i32).unwrap_or(0)
     }

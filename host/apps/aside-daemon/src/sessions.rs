@@ -113,6 +113,7 @@ fn input_options(settings: &SettingsStore, clients: &ClientStore, cert: Option<&
         view_only: false,
         block_input: cert.and_then(|c| clients.is_paired_cert(c)).is_some_and(|c| c.block_input),
         hide_cursor: false,
+        detach_touch: false,
         ime: false,
         trackpad_speed: cfg.trackpad_speed,
         pen_cursor: cfg.pen_cursor,
@@ -398,10 +399,11 @@ pub async fn run(
                                 }
                             }
                         }
-                        Msg::Options { view_only, hide_cursor, .. } => {
+                        Msg::Options { view_only, hide_cursor, detach_touch, .. } => {
                             let mut input = r.input.clone();
                             if let Some(v) = view_only { input.view_only = v; }
                             if let Some(h) = hide_cursor { input.hide_cursor = h; }
+                            if let Some(d) = detach_touch { input.detach_touch = d; }
                             push_input(r, input).await;
                         }
                         Msg::ImeActive { active } => {
@@ -460,10 +462,11 @@ pub async fn run(
                         // The tablet's own choices stay as it set them.
                         input.view_only = r.input.view_only;
                         input.hide_cursor = r.input.hide_cursor;
+                        input.detach_touch = r.input.detach_touch;
                         input.ime = r.input.ime;
                         if let Some(a) = &r.aside {
                             if input.block_input != r.input.block_input {
-                                let _ = a.out.send(Msg::Options { view_only: None, input_blocked: Some(input.block_input), hide_cursor: None });
+                                let _ = a.out.send(Msg::Options { view_only: None, input_blocked: Some(input.block_input), hide_cursor: None, detach_touch: None });
                             }
                         }
                         if serde_json::to_string(&input).ok() != serde_json::to_string(&r.input).ok() {

@@ -146,6 +146,7 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
     var ballY by remember { mutableStateOf(InputPrefs.ballY(context)) }
     var mode by remember { mutableStateOf(InputPrefs.mode(context)) }
     var virtualMouse by remember { mutableStateOf(InputPrefs.virtualMouse(context)) }
+    var detachTouch by remember { mutableStateOf(InputPrefs.detachTouch(context) && !virtualMouse) }
     var pointerSpeed by remember { mutableStateOf(InputPrefs.trackpadSpeed(context)) }
     var page by remember { mutableStateOf(PanelPage.MAIN) }
     var cursor by remember { mutableStateOf(androidx.compose.ui.geometry.Offset(0.5f, 0.5f)) }
@@ -154,6 +155,7 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
     var videoWidthPx by remember { mutableIntStateOf(0) }
     var input by remember { mutableStateOf<StreamInput?>(null) }
     val ownCursor = mode == InputMode.TRACKPAD || virtualMouse
+    val detachActive = mode == InputMode.TOUCH && !virtualMouse && detachTouch
     // Keyboard panel (design §9.7) and its input-method text box (§9.10).
     var keyboardOpen by remember { mutableStateOf(false) }
     var kbTab by remember { mutableStateOf(KeyboardTab.IME) }
@@ -205,9 +207,12 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
     }
     // Push the mode to the input handler, and keep the PC's cursor out of the picture while
     // the tablet draws its own (sent again after a reconnect by the core).
-    LaunchedEffect(mode, pointerSpeed, input, ownCursor, stats.state == "streaming") {
+    LaunchedEffect(mode, pointerSpeed, input, ownCursor, detachActive, stats.state == "streaming") {
         input?.let { it.mode = mode; it.trackpadSpeed = pointerSpeed }
-        if (stats.state == "streaming") Native.streamHideCursor(ownCursor)
+        if (stats.state == "streaming") {
+            Native.streamHideCursor(ownCursor)
+            Native.streamDetachTouch(detachActive)
+        }
     }
 
     // Device orientation (design §9.5): the tablet turned and the PC's display didn't (held
@@ -508,7 +513,16 @@ fun StreamScreen(host: DiscoveredHost, onExit: () -> Unit) {
                                 if (mode == InputMode.TOUCH) {
                                     PanelSwitchRow(stringResource(R.string.panel_virtual_mouse), stringResource(R.string.panel_virtual_mouse_hint), virtualMouse) {
                                         virtualMouse = it; InputPrefs.setVirtualMouse(context, it)
-                                        if (it) close()
+                                        if (it) {
+                                            detachTouch = false; InputPrefs.setDetachTouch(context, false)
+                                            close()
+                                        }
+                                    }
+                                    PanelSwitchRow(stringResource(R.string.panel_detach_touch), stringResource(R.string.panel_detach_touch_hint), detachTouch) {
+                                        detachTouch = it; InputPrefs.setDetachTouch(context, it)
+                                        if (it) {
+                                            virtualMouse = false; InputPrefs.setVirtualMouse(context, false)
+                                        }
                                     }
                                 } else {
                                     Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {

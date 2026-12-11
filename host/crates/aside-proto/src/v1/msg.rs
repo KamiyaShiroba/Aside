@@ -83,6 +83,10 @@ pub enum Msg {
         /// Client -> host: the tablet draws the cursor itself; keep it out of the picture.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hide_cursor: Option<bool>,
+        /// Client -> host: save the PC mouse position before touch/pen input and restore it on
+        /// the next physical mouse movement.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detach_touch: Option<bool>,
     },
     /// Host -> client: the PC's cursor changed (shape, or shown / hidden). Sent while the
     /// tablet draws the cursor itself (`hideCursor`), so it can draw the PC's own.

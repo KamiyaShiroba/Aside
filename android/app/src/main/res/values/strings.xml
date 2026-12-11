@@ -125,6 +125,8 @@
     <string name="panel_shortcuts">System shortcuts</string>
     <string name="panel_virtual_mouse">Virtual mouse</string>
     <string name="panel_virtual_mouse_hint">Drag the on-screen mouse to move the cursor. Tap its buttons to click.</string>
+    <string name="panel_detach_touch">Detached touch</string>
+    <string name="panel_detach_touch_hint">After touch or pen input, moving the PC mouse returns the cursor to its previous position.</string>
     <string name="panel_pointer_speed">Speed</string>
     <string name="panel_pointer_hint">One finger moves the cursor · tap = left click · two-finger tap = right click · two fingers scroll · tap then hold to drag</string>
     <string name="display_fps">Frame rate</string>

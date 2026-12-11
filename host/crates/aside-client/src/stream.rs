@@ -140,6 +140,7 @@ struct Shared {
     /// Out of sync after a loss: waiting for a keyframe or a recovery frame.
     want_idr: AtomicBool,
     hide_cursor: AtomicBool,
+    detach_touch: AtomicBool,
     /// The PC's cursor (latest `cursor` message) and a counter bumped on every change.
     cursor: Mutex<Option<aside_proto::v1::msg::CursorShape>>,
     cursor_serial: AtomicU32,
@@ -295,14 +296,21 @@ impl Stream {
     }
 
     pub fn set_view_only(&self, v: bool) {
-        let _ = self.cmds.send(Msg::Options { view_only: Some(v), input_blocked: None, hide_cursor: None });
+        let _ = self.cmds.send(Msg::Options { view_only: Some(v), input_blocked: None, hide_cursor: None, detach_touch: None });
     }
 
     /// The tablet draws the cursor itself (trackpad / virtual mouse): keep it out of the picture.
     /// Remembered and sent again after a reconnect.
     pub fn set_hide_cursor(&self, h: bool) {
         self.shared.hide_cursor.store(h, Ordering::Release);
-        let _ = self.cmds.send(Msg::Options { view_only: None, input_blocked: None, hide_cursor: Some(h) });
+        let _ = self.cmds.send(Msg::Options { view_only: None, input_blocked: None, hide_cursor: Some(h), detach_touch: None });
+    }
+
+    /// Touch mode (without virtual mouse): restore the PC's cursor on the next physical mouse move.
+    /// Remembered and sent again after a reconnect.
+    pub fn set_detach_touch(&self, d: bool) {
+        self.shared.detach_touch.store(d, Ordering::Release);
+        let _ = self.cmds.send(Msg::Options { view_only: None, input_blocked: None, hide_cursor: None, detach_touch: Some(d) });
     }
 
     /// Bumped whenever the PC's cursor changes (cheap to poll).
@@ -375,6 +383,7 @@ pub fn start(core: &'static Core, host_id: &str, req: StartRequest, decoder: Box
         keying_version: AtomicU32::new(0),
         want_idr: AtomicBool::new(true),
         hide_cursor: AtomicBool::new(false),
+        detach_touch: AtomicBool::new(false),
         cursor: Mutex::new(None),
         cursor_serial: AtomicU32::new(0),
         ime_active: AtomicBool::new(false),
@@ -788,9 +797,20 @@ async fn control(core: &'static Core, host_id: &str, mut req: StartRequest, deco
                         break 'session Err(e);
                     }
                     send_feedback(&udp, &shared, media::KIND_KEEPALIVE);
-                    // A new session on the PC: repeat the tablet's cursor choice.
-                    if shared.hide_cursor.load(Ordering::Acquire) {
-                        let _ = write_msg(&mut conn.wr, &Msg::Options { view_only: None, input_blocked: None, hide_cursor: Some(true) }).await;
+                    // A new session on the PC: repeat the tablet's cursor and touch choices.
+                    let hide = shared.hide_cursor.load(Ordering::Acquire);
+                    let detach = shared.detach_touch.load(Ordering::Acquire);
+                    if hide || detach {
+                        let _ = write_msg(
+                            &mut conn.wr,
+                            &Msg::Options {
+                                view_only: None,
+                                input_blocked: None,
+                                hide_cursor: hide.then_some(true),
+                                detach_touch: detach.then_some(true),
+                            },
+                        )
+                        .await;
                     }
                     if shared.ime_active.load(Ordering::Acquire) {
                         let _ = write_msg(&mut conn.wr, &Msg::ImeActive { active: true }).await;

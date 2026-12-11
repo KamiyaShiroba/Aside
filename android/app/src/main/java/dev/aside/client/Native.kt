@@ -80,6 +80,8 @@ object Native {
     external fun streamDesign(on: Boolean)
     /** Trackpad / mouse modes: leave the PC's cursor out of the picture (the tablet draws its own). */
     external fun streamHideCursor(on: Boolean)
+    /** Touch mode without virtual mouse: restore the PC's cursor on the next physical mouse move. */
+    external fun streamDetachTouch(on: Boolean)
     /** Bumped whenever the PC's cursor changes. */
     external fun streamCursorSerial(): Int
     /** [visible u8][width, height, hotX, hotY as i32 LE][premultiplied RGBA]; empty if none yet. */

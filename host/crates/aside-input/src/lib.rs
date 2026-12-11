@@ -7,7 +7,9 @@
 
 use std::collections::HashMap;
 
+pub mod detach;
 pub mod wintab;
+pub use detach::DetachMouse;
 pub use wintab::WintabPen;
 
 use anyhow::Result;

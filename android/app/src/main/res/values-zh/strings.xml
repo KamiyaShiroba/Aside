@@ -124,6 +124,8 @@
     <string name="panel_shortcuts">系统快捷操作</string>
     <string name="panel_virtual_mouse">虚拟鼠标</string>
     <string name="panel_virtual_mouse_hint">拖动屏幕上的鼠标移动光标，点它的按键点击。</string>
+    <string name="panel_detach_touch">分离触控</string>
+    <string name="panel_detach_touch_hint">触控或手写笔操作后，下次移动电脑鼠标时回到原位。</string>
     <string name="panel_pointer_speed">速度</string>
     <string name="panel_pointer_hint">单指移动光标 · 轻点 = 左键 · 双指轻点 = 右键 · 双指滑动滚动 · 轻点后按住拖拽</string>
     <string name="display_fps">帧率</string>
