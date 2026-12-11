@@ -16,3 +16,4 @@ pub mod rtsp;
 pub mod session;
 pub mod settings;
 pub mod v1;
+pub mod wintab;

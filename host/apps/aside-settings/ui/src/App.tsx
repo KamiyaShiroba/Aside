@@ -215,6 +215,7 @@ function Shell({ state, send, error }: { state: State; send: (r: Request) => Pro
                   ]}
                 />
               </div>
+              <PenInputRow state={state} set={set} send={send} />
             </List>
           )}
           {page === 'shortcuts' && <Shortcuts state={state} set={set} />}
@@ -255,6 +256,63 @@ function SpeedSlider({ value, onCommit }: { value: number; onCommit: (v: number)
       onValueChange={setLive}
       onValueCommit={onCommit}
     />
+  )
+}
+
+/** Pen input backend (Windows Ink / Wintab) + system wintab32.dll status. */
+function PenInputRow({ state, set, send }: { state: State; set: (p: Partial<Settings>) => void; send: (r: Request) => Promise<void> }) {
+  const t = useT()
+  const [busy, setBusy] = useState(false)
+  const w = state.wintab
+  const thirdParty = w.kind === 'thirdParty'
+  const installed = w.kind === 'installed'
+  const value = installed ? state.settings.penInput : 'windowsInk'
+
+  const run = async (req: Request) => {
+    setBusy(true)
+    try { await send(req) } finally { setBusy(false) }
+  }
+
+  return (
+    <div className="row stack">
+      <RowText title={t('settings-pen-input')} hint={t('settings-pen-input.hint')} />
+      <SegmentedControl
+        label={t('settings-pen-input')}
+        fullWidth
+        value={value}
+        onValueChange={v => {
+          if (v === 'windowsInk') set({ penInput: 'windowsInk' })
+          else if (installed) set({ penInput: 'wintab' })
+          else if (!thirdParty && !busy) void run({ op: 'installWintab' })
+        }}
+        options={[
+          { value: 'windowsInk', label: t('settings-pen-input.windows-ink') },
+          { value: 'wintab', label: t('settings-pen-input.wintab'), disabled: thirdParty },
+        ]}
+      />
+      {thirdParty && (
+        <Alert
+          tone="info"
+          title={w.provider ? t('settings-wintab-conflict', { provider: w.provider }) : t('settings-wintab-conflict-unknown')}
+        />
+      )}
+      {w.kind === 'notInstalled' && (
+        <div className="wintab-status">
+          <div className="row-hint">{t('settings-wintab-not-installed')}</div>
+          <Button variant="secondary" size="sm" disabled={busy} onClick={() => void run({ op: 'installWintab' })}>
+            {t('settings-wintab-install')}
+          </Button>
+        </div>
+      )}
+      {installed && (
+        <div className="wintab-status">
+          <div className="row-hint">{t('settings-wintab-installed')}</div>
+          <Button variant="secondary" size="sm" disabled={busy} onClick={() => void run({ op: 'uninstallWintab' })}>
+            {t('settings-wintab-uninstall')}
+          </Button>
+        </div>
+      )}
+    </div>
   )
 }
 

@@ -122,6 +122,16 @@ settings-pen-cursor = 笔悬停时显示
     .windows-pen = Windows 笔光标
     .hidden = 不显示
     .hint = 笔悬停在平板上方时，电脑上显示的光标
+settings-pen-input = 笔输入方式
+    .windows-ink = Windows Ink
+    .wintab = Wintab
+    .hint = 供旧版 Photoshop、SAI 等只支持 Wintab 的软件使用
+settings-wintab-not-installed = 还没有安装 { -brand } 的 Wintab 组件。安装需要管理员确认。
+settings-wintab-install = 安装 Wintab
+settings-wintab-installed = 已安装 { -brand } 的 Wintab 组件。使用 Wintab 时，笔接触屏幕不显示四芒星光标。
+settings-wintab-uninstall = 卸载 Wintab
+settings-wintab-conflict = 系统里已经有 { $provider } 的 Wintab 驱动。Windows 只能保留一份 Wintab，{ -brand } 不会覆盖它。
+settings-wintab-conflict-unknown = 系统里已经有其他 Wintab 驱动。Windows 只能保留一份 Wintab，{ -brand } 不会覆盖它。
 
 settings-shortcut-recall = 召回虚拟屏上的窗口
     .hint = 把虚拟屏上的窗口移到主屏；平板重新连接后自动放回

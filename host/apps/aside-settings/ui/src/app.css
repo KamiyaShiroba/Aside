@@ -101,6 +101,7 @@ html.no-glass body { background: var(--solid-window); }
 .row-text { flex: 1; min-width: 0; }
 .row-title { font-weight: 500; }
 .row-hint { margin-top: 3px; font-size: 12.5px; color: var(--text-2); line-height: 1.45; }
+.wintab-status { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 
 .offline { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; flex: 1; padding: 40px; text-align: center; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }

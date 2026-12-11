@@ -69,6 +69,8 @@ pub struct InputOptions {
     pub ime: bool,
     pub trackpad_speed: f32,
     pub pen_cursor: crate::settings::PenCursorSetting,
+    #[serde(default)]
+    pub pen_input: crate::settings::PenInputSetting,
 }
 
 impl InputOptions {
@@ -90,7 +92,15 @@ pub enum SessionCmd {
 
 impl Default for InputOptions {
     fn default() -> Self {
-        Self { view_only: false, block_input: false, hide_cursor: false, ime: false, trackpad_speed: 1.0, pen_cursor: Default::default() }
+        Self {
+            view_only: false,
+            block_input: false,
+            hide_cursor: false,
+            ime: false,
+            trackpad_speed: 1.0,
+            pen_cursor: Default::default(),
+            pen_input: Default::default(),
+        }
     }
 }
 

@@ -409,7 +409,7 @@ M0 实测：显示器由 NVIDIA 驱动、却用 Intel 采集和编码时，总�
 - 手写笔：支持压感、倾斜、悬停、橡皮擦和侧键。主机端提供两种笔输入接口，在设置里切换：
   - **Windows Ink（默认）**：通过合成指针设备（`CreateSyntheticPointerDevice` + `PT_PEN`）注入，应用从 WM_POINTER / Windows Ink 拿到压感和倾斜，不需要驱动。Photoshop、CSP（"Tablet PC"模式）、Krita、Blender 等主流软件都支持。
   - **Wintab（可选）**：给只认 Wintab 的软件，或者习惯 Wintab 手感的用户。Wintab 的原理是应用加载系统里的 `wintab32.dll`，这个文件由数位板驱动提供（Wacom、Huion、XP-Pen 各有自己的版本）。Aside 要按公开的 Wintab 规范自己实现一个 `wintab32.dll`，把笔数据喂给它。
-    - **风险**：系统里同时只能有一个 `wintab32.dll`。如果已经装了 Wacom 等驱动就会冲突，所以只在检测到没有其他 Wintab 提供者时才安装，或者让用户明确选择。[待验证]
+    - **风险**：系统里同时只能有一个 `wintab32.dll`。如果已经装了 Wacom 等驱动就会冲突，所以只在检测到没有其他 Wintab 提供者时才安装（M5.4 已实现并实测：通过 PE 版本信息识别 `System32` / `SysWOW64` 下已有第三方驱动并拒绝覆盖）。
   - Wacom 自己的驱动也是同时提供这两条路，由用户在软件里选"Windows Ink"还是"Wintab"。所以 Aside 这样设计和 Wacom 的做法是一致的。
 - 防误触：笔进入悬停范围时，忽略手掌和手指的触控（可设为只忽略大面积接触）；笔离开后，延迟一小会儿再恢复触控。
 - 压感曲线可调（在平板端设置，按设备保存）；笔侧键可以映射为右键、橡皮擦、中键或自定义快捷键。

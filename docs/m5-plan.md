@@ -71,7 +71,7 @@
 | **M5.1 HDR10 全链路** ✅ 2026-12-09 | 协议：平板上报 HDR 能力（类型、峰值 / 最低亮度、解码器 profile），电脑告知当前是否 HDR；电脑检测虚拟屏 HDR 开关，切换采集格式和转换着色器；SDR / HDR 切换不断开串流；平板切 dataspace、传元数据；补写母版显示器 SEI（137）；设置显示页的 HDR 开关 | Windows 打开 / 关闭 HDR，平板画面跟着切换，不断开、不偏色 |
 | **M5.2 亮度映射** ✅ 2026-12-10 | 按平板亮度生成 EDID（CTA-861 HDR 静态元数据），写入 VDD；Windows HDR 校准应用能识别正确的亮度范围 | Windows 显示的最高亮度为 1000 尼特；HDR 校准应用的测试图在平板上的裁切点正确 |
 | **M5.3 色彩准确** ✅ 2026-12-10 | 色块自动比对工具（SDR 8-bit / 10-bit、HDR）；修正发现的误差；ICC 校色流程文档；平板端“显示模式”提示（§8.2） | SDR 色块读回误差不超过 1 级（8-bit）；HDR 色块在 PQ 曲线上的误差在可接受范围内 |
-| **M5.4 Wintab** | `wintab32.dll` 提供程序（上下文、数据包队列、压感、倾斜、按键）；检测已有提供程序；设置项 | Krita（Wintab 模式）、Photoshop 旧版或 SAI 里有压感和倾斜；装了 Wacom 驱动的电脑上不安装 |
+| **M5.4 Wintab** ✅ 2026-12-11 | `wintab32.dll` 提供程序（上下文、数据包队列、压感、倾斜、按键）；检测已有提供程序；设置项 | Krita（Wintab 模式）、Photoshop 旧版或 SAI 里有压感和倾斜；装了 Wacom 驱动的电脑上不安装 |
 
 ## M5.0 结果（2026-12-09）
 
@@ -111,6 +111,14 @@ M5.0 的两个测试开关已去掉，换成协议字段（`start.hdr`、`starte
 - **HDR**：平板截 HDR 图层时会色调映射到 SDR（白 255 → 214，暗部抬高，蓝色带红），截屏不能用来判断。改在电脑上验证：sRGB 色块按 Windows 的方式（SDR 白 200 尼特）换成 scRGB，经 HDR10 着色器、读回 P010、按 BT.2020 PQ 反算，误差最大为 SDR 白的 1.06%，在 10-bit PQ 的量化精度以内，纯蓝反算回来没有红色。平板屏幕实际显示的 HDR 颜色要用校色仪测。
 - **显示模式提示**：M3 已经在显示面板加了“把屏幕色彩模式设为原色 / 标准 / sRGB”的提示。系统没有通用接口读当前色彩模式（小米是厂商私有设置），所以不做自动检测。
 - **ICC 校色流程**：`docs/color-calibration.md`。
+
+## M5.4 结果（2026-12-11）
+
+测试工具：`cargo run --release -p aside-wintab --example wintab_check [-- --self-test]`（显式 `LoadLibraryW` 加载 `wintab32.dll`，在不改动 `System32` 第三方驱动的机器上也能完整实测）。开发覆盖开关：`ASIDE_PEN_INPUT=wintab`。
+
+- **提供程序（`host/crates/aside-wintab`）**：编出 `wintab32.dll`，用 `wintab32.def` 导出 Wintab 1.4 全部标准函数与序号，通过 `version.rc` 写入 `CompanyName = Aside` / `InternalName = aside-wintab` 以便区分第三方驱动。实现上下文管理、队列、8192 级压感、倾斜（方位角 / 仰角）、按键、橡皮擦（`PK_CURSOR = 2` + `TPS_INVERT`）、x64 `PK_CONTEXT` 8 字节对齐和负 `lcOutExtY` 屏幕坐标映射。
+- **管道与鼠标注入**：`aside-session` 在 Wintab 模式下经命名管道 `\\.\pipe\aside-wintab` 以非阻塞消息模式广播 56 字节定长笔数据包，同时用 `SendInput` 驱动系统鼠标移动与左键，笔尖接触时不出现四芒星光标。
+- **冲突检测与设置项**：`aside-daemon/src/wintab.rs` 通过 PE 版本信息检查 `System32` 与 `SysWOW64` 下的 `wintab32.dll`。在装有 Wacom 驱动的机器上正确识别 `Wacom Co. Ltd.`，设置页禁用 Wintab 选项并说明原因，不覆盖已有驱动；无冲突时提供提权安装/卸载按钮。
 
 ## 待定
 

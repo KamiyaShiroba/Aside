@@ -83,13 +83,19 @@ pub struct Geometry {
 impl Geometry {
     /// Normalised frame coordinates (0..1) -> virtual-desktop pixel on the captured monitor.
     pub fn map(&self, nx: f32, ny: f32) -> (i32, i32) {
+        let (x, y) = self.map_f32(nx, ny);
+        (x as i32, y as i32)
+    }
+
+    /// Sub-pixel virtual-desktop coordinates on the captured monitor (used by Wintab).
+    pub fn map_f32(&self, nx: f32, ny: f32) -> (f32, f32) {
         let fx = (nx.clamp(0.0, 1.0) * self.frame_w as f32).clamp(self.fit_left as f32, (self.fit_left + self.fit_w) as f32);
         let fy = (ny.clamp(0.0, 1.0) * self.frame_h as f32).clamp(self.fit_top as f32, (self.fit_top + self.fit_h) as f32);
         let mx = (fx - self.fit_left as f32) * self.mon_w as f32 / self.fit_w.max(1) as f32;
         let my = (fy - self.fit_top as f32) * self.mon_h as f32 / self.fit_h.max(1) as f32;
         (
-            self.mon_left + (mx as i32).clamp(0, self.mon_w - 1),
-            self.mon_top + (my as i32).clamp(0, self.mon_h - 1),
+            self.mon_left as f32 + mx.clamp(0.0, (self.mon_w - 1).max(0) as f32),
+            self.mon_top as f32 + my.clamp(0.0, (self.mon_h - 1).max(0) as f32),
         )
     }
 

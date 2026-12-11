@@ -6,6 +6,7 @@ members = [
     "crates/aside-input",
     "crates/aside-i18n",
     "crates/aside-client",
+    "crates/aside-wintab",
     "apps/aside-daemon",
     "apps/aside-session",
     "apps/aside-settings",

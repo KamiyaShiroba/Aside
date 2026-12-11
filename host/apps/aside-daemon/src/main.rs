@@ -35,6 +35,7 @@ mod strings;
 mod tray;
 mod usblink;
 mod vdd;
+mod wintab;
 
 use sessions::ManagerCmd;
 use tray::{Tray, TrayCmd, TrayEvent};

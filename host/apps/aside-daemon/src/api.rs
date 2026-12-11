@@ -35,11 +35,12 @@ impl Api {
         let ok = self.tray.apply(s.mouse_guard, s.recall_hotkey.clone()).await;
         self.recall_ok.store(ok, Ordering::Relaxed);
         tracing::info!(
-            "settings applied: language {lang}, mouse guard {}, recall {}, trackpad x{}, pen cursor {:?}",
+            "settings applied: language {lang}, mouse guard {}, recall {}, trackpad x{}, pen cursor {:?}, pen input {:?}",
             s.mouse_guard,
             s.recall_hotkey.as_ref().map(|h| h.label()).unwrap_or_else(|| "off".into()),
             s.trackpad_speed,
-            s.pen_cursor
+            s.pen_cursor,
+            s.pen_input
         );
     }
 
@@ -78,6 +79,7 @@ impl Api {
             pairing: self.v1.pairing_view().map(|p| Pairing { qr: p.qr, code: p.code, expires_at: p.expires_at, code_usable: p.code_usable }),
             last_paired: self.v1.last_paired().map(|(name, at)| LastPaired { name, at }),
             hdr: self.hdr_switch(),
+            wintab: crate::wintab::detect(),
         }
     }
 
@@ -101,6 +103,22 @@ impl Api {
                 let m = crate::vdd::display().ok_or_else(|| anyhow::anyhow!("virtual display not found"))?;
                 aside_media::gpu::set_hdr(&m, on)?;
                 tracing::info!("virtual display HDR {} (from settings)", if on { "on" } else { "off" });
+            }
+            Request::InstallWintab => {
+                tokio::task::spawn_blocking(crate::wintab::install).await??;
+                let mut s = self.settings.get();
+                s.pen_input = aside_proto::settings::PenInputSetting::Wintab;
+                let s = self.settings.set(s)?;
+                self.apply(&s).await;
+                let _ = self.sessions.send(crate::sessions::ManagerCmd::InputChanged);
+            }
+            Request::UninstallWintab => {
+                tokio::task::spawn_blocking(crate::wintab::uninstall).await??;
+                let mut s = self.settings.get();
+                s.pen_input = aside_proto::settings::PenInputSetting::WindowsInk;
+                let s = self.settings.set(s)?;
+                self.apply(&s).await;
+                let _ = self.sessions.send(crate::sessions::ManagerCmd::InputChanged);
             }
             Request::StartPairing => self.v1.start_pairing(),
             Request::StopPairing => self.v1.stop_pairing(),

@@ -95,6 +95,14 @@ pub enum PenCursorSetting {
     Hidden,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PenInputSetting {
+    #[default]
+    WindowsInk,
+    Wintab,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -107,6 +115,7 @@ pub struct Settings {
     /// Relative (trackpad) pointer speed multiplier.
     pub trackpad_speed: f32,
     pub pen_cursor: PenCursorSetting,
+    pub pen_input: PenInputSetting,
 }
 
 impl Default for Settings {
@@ -117,6 +126,7 @@ impl Default for Settings {
             recall_hotkey: Some(Hotkey { ctrl: true, alt: true, shift: true, win: false, key: "KeyA".into() }),
             trackpad_speed: 1.0,
             pen_cursor: PenCursorSetting::System,
+            pen_input: PenInputSetting::WindowsInk,
         }
     }
 }

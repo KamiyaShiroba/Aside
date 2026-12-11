@@ -21,6 +21,10 @@ pub enum Request {
     StopPairing,
     /// Windows HDR on the virtual display (M5.1).
     SetHdr { on: bool },
+    /// Installs Aside's wintab32.dll into System32 (refused if another provider is present).
+    InstallWintab,
+    /// Removes Aside's wintab32.dll from System32 (only if it belongs to Aside).
+    UninstallWintab,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -85,6 +89,21 @@ pub struct State {
     /// shows HDR10; None hides the switch.
     #[serde(default)]
     pub hdr: Option<HdrSwitch>,
+    /// System Wintab provider state (`C:\Windows\System32\wintab32.dll`, M5.4).
+    #[serde(default)]
+    pub wintab: WintabStatus,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum WintabStatus {
+    /// No `wintab32.dll` is installed; Aside can install its own.
+    #[default]
+    NotInstalled,
+    /// Aside's `wintab32.dll` is installed in System32.
+    Installed,
+    /// Another tablet driver (Wacom, Huion, XP-Pen, …) already provides `wintab32.dll`.
+    ThirdParty { provider: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

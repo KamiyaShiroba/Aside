@@ -116,6 +116,13 @@ fn input_options(settings: &SettingsStore, clients: &ClientStore, cert: Option<&
         ime: false,
         trackpad_speed: cfg.trackpad_speed,
         pen_cursor: cfg.pen_cursor,
+        pen_input: if cfg.pen_input == aside_proto::settings::PenInputSetting::Wintab
+            && crate::wintab::detect() == aside_proto::daemon_api::WintabStatus::Installed
+        {
+            aside_proto::settings::PenInputSetting::Wintab
+        } else {
+            aside_proto::settings::PenInputSetting::WindowsInk
+        },
     }
 }
 

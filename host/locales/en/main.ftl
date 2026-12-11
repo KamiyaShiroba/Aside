@@ -122,6 +122,16 @@ settings-pen-cursor = While the pen hovers, show
     .windows-pen = The Windows pen cursor
     .hidden = Nothing
     .hint = Cursor shown on the PC while the pen hovers over the tablet
+settings-pen-input = Pen input
+    .windows-ink = Windows Ink
+    .wintab = Wintab
+    .hint = For older Photoshop, SAI and other apps that only support Wintab
+settings-wintab-not-installed = { -brand }'s Wintab component is not installed. Installing requires administrator approval.
+settings-wintab-install = Install Wintab
+settings-wintab-installed = { -brand }'s Wintab component is installed. In Wintab mode, the cursor does not turn into a star on contact.
+settings-wintab-uninstall = Uninstall Wintab
+settings-wintab-conflict = A Wintab driver from { $provider } is already installed. Windows allows only one Wintab provider, so { -brand } will not replace it.
+settings-wintab-conflict-unknown = Another Wintab driver is already installed. Windows allows only one Wintab provider, so { -brand } will not replace it.
 
 settings-shortcut-recall = Bring back windows from the virtual display
     .hint = Moves its windows to the main display; they go back when the tablet reconnects

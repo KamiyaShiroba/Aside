@@ -7,6 +7,9 @@
 
 use std::collections::HashMap;
 
+pub mod wintab;
+pub use wintab::WintabPen;
+
 use anyhow::Result;
 use windows::Win32::Foundation::{HANDLE, HWND, POINT, RECT};
 use windows::Win32::UI::Controls::{

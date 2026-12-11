@@ -8,8 +8,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use aside_proto::ipc::InputOptions;
-use aside_proto::settings::PenCursorSetting;
-use aside_input::{self as inj, Button, Pen, PenCursor, PenState, Phase, Touch};
+use aside_proto::settings::{PenCursorSetting, PenInputSetting};
+use aside_input::{self as inj, Button, Pen, PenCursor, PenState, Phase, Touch, WintabPen};
 use aside_media::Geometry;
 use aside_proto::input::{parse, InputEvent, TouchEventType, MOD_ALT, MOD_CTRL, MOD_EXTENDED, MOD_SHIFT, ROT_UNKNOWN, TILT_UNKNOWN};
 
@@ -47,6 +47,7 @@ struct State {
     geo: Option<Geometry>,
     touch: Option<Touch>,
     pen: Option<Pen>,
+    wintab: Option<WintabPen>,
     held_keys: HashSet<u16>,
     held_buttons: HashSet<u8>,
     repeat: Option<(u16, bool, Instant)>,
@@ -56,7 +57,19 @@ struct State {
     rel_scale: f32,
     rel_acc: (f32, f32),
     pen_cursor: PenCursor,
+    pen_input: PenInputSetting,
     ignore: bool,
+}
+
+/// Pen input backend from the settings; `ASIDE_PEN_INPUT` = wintab | ink overrides (dev).
+fn pen_input(opts: &InputOptions) -> PenInputSetting {
+    match std::env::var("ASIDE_PEN_INPUT") {
+        Ok(v) => match v.to_lowercase().as_str() {
+            "wintab" => PenInputSetting::Wintab,
+            _ => PenInputSetting::WindowsInk,
+        },
+        Err(_) => opts.pen_input,
+    }
 }
 
 /// Pen cursor from the settings; `ASIDE_PEN_CURSOR` = system | pen | none overrides (dev).
@@ -77,10 +90,12 @@ fn rel_scale(opts: &InputOptions) -> f32 {
 }
 
 fn run(rx: mpsc::Receiver<Msg>, opts: InputOptions) {
+    let mode = pen_input(&opts);
     let mut s = State {
         geo: None,
         touch: None,
         pen: None,
+        wintab: (mode == PenInputSetting::Wintab).then(WintabPen::new),
         held_keys: HashSet::new(),
         held_buttons: HashSet::new(),
         repeat: None,
@@ -90,12 +105,13 @@ fn run(rx: mpsc::Receiver<Msg>, opts: InputOptions) {
         rel_scale: rel_scale(&opts),
         rel_acc: (0.0, 0.0),
         pen_cursor: pen_cursor(&opts),
+        pen_input: mode,
         ignore: opts.ignores_input(),
     };
     if s.ignore {
         tracing::info!("input is ignored (view only {}, blocked on the PC {})", opts.view_only, opts.block_input);
     }
-    tracing::info!("pen cursor: {:?}", s.pen_cursor);
+    tracing::info!("pen input: {:?}, cursor: {:?}", s.pen_input, s.pen_cursor);
     if s.rel_scale != 1.0 {
         tracing::info!("relative mouse speed x{}", s.rel_scale);
     }
@@ -135,6 +151,13 @@ fn run(rx: mpsc::Receiver<Msg>, opts: InputOptions) {
             if (!p.in_contact() && quiet >= PEN_HOVER_TIMEOUT) || quiet >= POINTER_STALE_TIMEOUT {
                 tracing::info!("pen released after {} ms without events", quiet.as_millis());
                 p.leave();
+            }
+        }
+        if let Some(w) = s.wintab.as_mut().filter(|w| w.active()) {
+            let quiet = s.last_pen.elapsed();
+            if (!w.in_contact() && quiet >= PEN_HOVER_TIMEOUT) || quiet >= POINTER_STALE_TIMEOUT {
+                tracing::info!("wintab pen released after {} ms without events", quiet.as_millis());
+                w.leave();
             }
         }
         if let Some(t) = s.touch.as_mut().filter(|t| t.active()) {
@@ -181,6 +204,21 @@ impl State {
                 p.leave();
             }
         }
+        let mode = pen_input(&o);
+        if mode != self.pen_input {
+            tracing::info!("pen input: {mode:?}");
+            self.pen_input = mode;
+            if mode == PenInputSetting::Wintab {
+                if let Some(mut p) = self.pen.take() {
+                    p.leave();
+                }
+                if self.wintab.is_none() {
+                    self.wintab = Some(WintabPen::new());
+                }
+            } else if let Some(mut w) = self.wintab.take() {
+                w.leave();
+            }
+        }
     }
 
     fn reset(&mut self) {
@@ -198,6 +236,9 @@ impl State {
         }
         if let Some(p) = self.pen.as_mut() {
             p.leave();
+        }
+        if let Some(w) = self.wintab.as_mut() {
+            w.leave();
         }
     }
 
@@ -274,6 +315,24 @@ impl State {
             }
             InputEvent::Pen { event, tool, buttons, x, y, pressure_or_distance, rotation, tilt, .. } => {
                 let Some(g) = self.geo else { return };
+                if self.pen_input == PenInputSetting::Wintab {
+                    let w = self.wintab.get_or_insert_with(WintabPen::new);
+                    let (fx, fy) = g.map_f32(x, y);
+                    let eraser = tool == 2;
+                    let tilt_rot = (tilt != TILT_UNKNOWN && rotation != ROT_UNKNOWN).then_some((tilt as f64, rotation as f64));
+                    match event {
+                        TouchEventType::Down => w.event(Phase::Down, fx, fy, pressure_or_distance, eraser, buttons, tilt_rot),
+                        TouchEventType::Move => w.event(Phase::Move, fx, fy, pressure_or_distance, eraser, buttons, tilt_rot),
+                        TouchEventType::Up => w.event(Phase::Up, fx, fy, pressure_or_distance, eraser, buttons, tilt_rot),
+                        TouchEventType::Hover => w.event(Phase::Hover, fx, fy, pressure_or_distance, eraser, buttons, tilt_rot),
+                        TouchEventType::ButtonOnly => w.button_only(eraser, buttons),
+                        TouchEventType::HoverLeave | TouchEventType::Cancel | TouchEventType::CancelAll => w.leave(),
+                    }
+                    tracing::debug!("wintab pen {event:?} n=({x:.3},{y:.3}) -> ({fx:.1},{fy:.1}) p={pressure_or_distance:.2}");
+                    self.last_pointer = Instant::now();
+                    self.last_pen = Instant::now();
+                    return;
+                }
                 if self.pen.is_none() {
                     match Pen::new(self.pen_cursor) {
                         Ok(p) => self.pen = Some(p),

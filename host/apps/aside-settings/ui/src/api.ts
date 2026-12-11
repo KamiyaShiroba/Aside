@@ -3,6 +3,12 @@ import { invoke } from '@tauri-apps/api/core'
 
 export interface Hotkey { ctrl: boolean; alt: boolean; shift: boolean; win: boolean; key: string }
 export type PenCursor = 'system' | 'windowsPen' | 'hidden'
+export type PenInput = 'windowsInk' | 'wintab'
+
+export type WintabStatus =
+  | { kind: 'notInstalled' }
+  | { kind: 'installed' }
+  | { kind: 'thirdParty'; provider: string }
 
 export interface Settings {
   language: string | null
@@ -10,6 +16,7 @@ export interface Settings {
   recallHotkey: Hotkey | null
   trackpadSpeed: number
   penCursor: PenCursor
+  penInput: PenInput
 }
 
 export interface Device {
@@ -32,6 +39,8 @@ export interface State {
   lastPaired: { name: string; at: number } | null
   /** Windows HDR on the virtual display; null when no paired tablet shows HDR. */
   hdr: { on: boolean } | null
+  /** System Wintab provider state (C:\Windows\System32\wintab32.dll). */
+  wintab: WintabStatus
 }
 
 export type Request =
@@ -43,6 +52,8 @@ export type Request =
   | { op: 'startPairing' }
   | { op: 'stopPairing' }
   | { op: 'setHdr'; on: boolean }
+  | { op: 'installWintab' }
+  | { op: 'uninstallWintab' }
 
 interface Response { ok: boolean; error?: string; state?: State }
 
