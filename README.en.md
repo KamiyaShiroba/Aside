@@ -23,7 +23,7 @@ Aside adds a virtual secondary display on Windows, streams it to an Android tabl
 - **Low-latency hardware streaming**: Windows Graphics Capture (WGC) with GPU hardware encoding (NVENC / AMF / QuickSync), H.264 / HEVC / AV1, idle frame skipping, and 10-bit colour.
 - **Seamless Wi-Fi & USB switching**: Automatic LAN discovery over mDNS plus wired transport over Android USB tethering; live link probing, adaptive bitrate / frame rate / resolution, and a Design Mode preset prioritizing sharpness and 10-bit colour.
 - **Full tablet input**:
-  - Direct touch, pointer touchpad mode, and virtual mouse
+  - Direct touch (including an optional **Detached touch** mode that restores the PC mouse cursor on the next physical mouse movement), pointer touchpad mode, and virtual mouse
   - Stylus hover, pressure, tilt, and side-button mapping; supports **Windows Ink** and an optional **Wintab 1.4** provider (`wintab32.dll`) for legacy Photoshop, SAI, and other Wintab-only drawing apps
   - Soft keyboard, shortcut bar, live IME composition sync, and accessibility-based physical keyboard passthrough
 - **Colour & HDR10**: End-to-end HDR10 streaming and custom EDID luminance/gamut configuration; see [Colour Calibration Guide](docs/color-calibration.md).
@@ -43,6 +43,8 @@ Aside adds a virtual secondary display on Windows, streams it to an Android tabl
 2. Run the installer on your PC (tick the option to download and install MttVDD if not already installed, or run `install-vdd.ps1` from the portable zip), then launch `Aside.exe`.
 3. Install and open Aside on the tablet on the same LAN (or connected over USB with USB tethering enabled).
 4. Click **Add a device** in Aside Settings on the PC, scan the QR code or enter the 6-digit code on the tablet, and tap the PC card to connect.
+
+> **Stylus mode note**: When using the default **Windows Ink** mode, some drawing apps that support both APIs need to be switched away from Wintab to receive pressure (for example, in Clip Studio Paint, open **Preferences → Tablet** and select **Tablet PC**). For apps that only support Wintab (such as older Photoshop or SAI), enable **Wintab** in Aside Settings → Input.
 
 ## Building from Source
 

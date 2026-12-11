@@ -90,8 +90,14 @@ Write-Host "Created: $zipPath"
 
 # 2. Optional Inno Setup installer (if Inno Setup 6 is installed)
 $iscc = (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
-if (-not $iscc -and (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) {
-    $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+if (-not $iscc) {
+    foreach ($candidate in @(
+        (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
+        'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+        'C:\Program Files\Inno Setup 6\ISCC.exe'
+    )) {
+        if (Test-Path $candidate) { $iscc = $candidate; break }
+    }
 }
 if ($iscc) {
     $iss = Join-Path $PSScriptRoot 'installer\aside.iss'

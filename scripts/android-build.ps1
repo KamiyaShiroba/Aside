@@ -13,7 +13,14 @@ if (-not $env:JAVA_HOME) {
 }
 
 $gradleArgs = @()
-$proxy = if ($env:HTTPS_PROXY) { $env:HTTPS_PROXY } else { $env:HTTP_PROXY }
+$proxy = if ($env:HTTPS_PROXY) { $env:HTTPS_PROXY } elseif ($env:HTTP_PROXY) { $env:HTTP_PROXY } else { $null }
+if (-not $proxy) {
+    $inet = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+    if ($inet -and $inet.ProxyEnable -eq 1 -and $inet.ProxyServer) {
+        $ps = ($inet.ProxyServer -split ';' | Where-Object { $_ -notmatch '=' -or $_ -match '^https=' } | Select-Object -First 1) -replace '^https?=' , ''
+        if ($ps) { $proxy = if ($ps -match '^https?://') { $ps } else { "http://$ps" } }
+    }
+}
 if ($proxy) {
     $u = [Uri]$proxy
     $gradleArgs += "-Dhttp.proxyHost=$($u.Host)", "-Dhttp.proxyPort=$($u.Port)", "-Dhttps.proxyHost=$($u.Host)", "-Dhttps.proxyPort=$($u.Port)"

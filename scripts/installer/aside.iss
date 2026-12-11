@@ -1,8 +1,8 @@
-; Aside Windows installer (Inno Setup 6)
-; Build via: iscc /DAppVersion=0.1.0 /DStageDir=..\..\dist\stage-windows scripts\installer\aside.iss
+﻿; Aside Windows installer (Inno Setup 6)
+; Build via: iscc /DAppVersion=1.0.0 /DStageDir=..\..\dist\stage-windows scripts\installer\aside.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "1.0.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\dist\stage-windows"
@@ -36,12 +36,11 @@ AppMutex=Local\AsideDaemon
 CloseApplications=yes
 CloseApplicationsFilter=Aside.exe,aside-settings.exe,aside-session.exe
 RestartApplications=no
+ShowLanguageDialog=auto
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
-#if FileExists(CompilerPath + "Languages\ChineseSimplified.isl")
-Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
-#endif
+Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 
 [CustomMessages]
 english.VddGroup=Virtual display driver (required to extend the desktop):
@@ -58,7 +57,6 @@ english.VddRetryInstall=Retry driver installation
 english.VddOpenPage=Open driver download page
 english.VddSkipLater=Later
 
-#if FileExists(CompilerPath + "Languages\ChineseSimplified.isl")
 chinesesimplified.VddGroup=虚拟屏驱动（创建扩展副屏所需）：
 chinesesimplified.InstallVddTask=同意从 GitHub 下载并安装虚拟屏驱动（VirtualDisplayDriver 25.7.23）
 chinesesimplified.VddDownloadTitle=正在下载虚拟屏驱动
@@ -72,7 +70,6 @@ chinesesimplified.VddPostFailedBody=Aside 已安装完成，但虚拟屏驱动�
 chinesesimplified.VddRetryInstall=重试安装驱动
 chinesesimplified.VddOpenPage=打开驱动下载页
 chinesesimplified.VddSkipLater=稍后
-#endif
 
 [Tasks]
 Name: "installvdd"; Description: "{cm:InstallVddTask}"; GroupDescription: "{cm:VddGroup}"; Flags: unchecked; Check: not IsVddInstalled
@@ -184,10 +181,7 @@ begin
       Choice := TaskDialogMsgBox(
         CustomMessage('VddDownloadFailedTitle'),
         CustomMessage('VddDownloadFailedBody'),
-        mbError,
-        MB_YESNO,
-        [CustomMessage('VddRetry'), CustomMessage('VddContinue')],
-        0
+        mbError, MB_YESNO, [CustomMessage('VddRetry'), CustomMessage('VddContinue')], 0
       );
       if Choice = IDYES then
         Continue;
@@ -211,10 +205,7 @@ begin
       Choice := TaskDialogMsgBox(
         CustomMessage('VddPostFailedTitle'),
         CustomMessage('VddPostFailedBody'),
-        mbError,
-        MB_YESNOCANCEL,
-        [CustomMessage('VddRetryInstall'), CustomMessage('VddOpenPage'), CustomMessage('VddSkipLater')],
-        IDYES
+        mbError, MB_YESNOCANCEL, [CustomMessage('VddRetryInstall'), CustomMessage('VddOpenPage'), CustomMessage('VddSkipLater')], IDYES
       );
       if Choice = IDYES then
       begin
