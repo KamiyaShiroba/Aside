@@ -28,6 +28,7 @@ const ID_LOGS: usize = 20;
 const ID_RECALL: usize = 30;
 const ID_SETTINGS: usize = 40;
 const ID_ADD_DEVICE: usize = 41;
+const ID_UPDATE: usize = 45;
 const ID_FIX_ROUTE: usize = 50;
 const ID_DEVICE_BASE: usize = 1000;
 const ID_QUIT: usize = 99;
@@ -64,6 +65,8 @@ pub enum TrayCmd {
     /// Mouse guard and the recall shortcut. Reply: whether the shortcut was registered
     /// (true when it is disabled).
     Apply { mouse_guard: bool, recall: Option<Hotkey>, reply: oneshot::Sender<bool> },
+    /// Newer release available (shown in the tray menu), or None when up to date.
+    Update(Option<aside_proto::daemon_api::UpdateInfo>),
     Quit,
 }
 
@@ -76,6 +79,8 @@ pub enum TrayEvent {
     OpenSettings,
     /// Settings app straight into the pairing dialog.
     AddDevice,
+    /// Open the GitHub Releases page for the available update.
+    OpenUpdate,
     Quit,
 }
 
@@ -151,6 +156,8 @@ struct Inner {
     route_fix: Option<u32>,
     /// Interfaces already asked about since start (one dialog per adapter, then the menu).
     route_asked: Vec<u32>,
+    /// Available release, shown as an entry in the tray menu.
+    update: Option<aside_proto::daemon_api::UpdateInfo>,
 }
 
 const HOTKEY_RECALL: i32 = 1;
@@ -254,7 +261,7 @@ fn run(queue: Arc<Mutex<VecDeque<TrayCmd>>>, events: mpsc::UnboundedSender<TrayE
         // Until the daemon applies the settings (right after start).
         let guard_enabled = false;
         INNER.with(|i| {
-            *i.borrow_mut() = Some(Inner { hwnd, queue, events, state: TrayState::default(), icon, taskbar_created, guard_enabled, recall_label: None, vd: None, devices: Vec::new(), route_fix: None, route_asked: Vec::new() });
+            *i.borrow_mut() = Some(Inner { hwnd, queue, events, state: TrayState::default(), icon, taskbar_created, guard_enabled, recall_label: None, vd: None, devices: Vec::new(), route_fix: None, route_asked: Vec::new(), update: None });
         });
         add_icon();
         refresh_virtual_display();
@@ -453,6 +460,11 @@ unsafe fn show_menu(hwnd: HWND) {
     let _ = AppendMenuW(menu, MF_STRING, ID_RECALL, PCWSTR(recall_text.as_ptr()));
     let add = wz(&s::s("tray-menu-add-device"));
     let _ = AppendMenuW(menu, MF_STRING, ID_ADD_DEVICE, PCWSTR(add.as_ptr()));
+    let update = INNER.with(|i| i.borrow().as_ref().and_then(|x| x.update.clone()));
+    if let Some(u) = update {
+        let up = wz(&s::t("tray-menu-update", &[("version", u.version.into())]));
+        let _ = AppendMenuW(menu, MF_STRING, ID_UPDATE, PCWSTR(up.as_ptr()));
+    }
     let settings = wz(&s::s("tray-menu-settings"));
     let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, PCWSTR(settings.as_ptr()));
     let logs: Vec<u16> = s::s("tray-menu-logs").encode_utf16().chain([0]).collect();
@@ -496,6 +508,7 @@ unsafe fn show_menu(hwnd: HWND) {
         ID_LOGS => Some(TrayEvent::OpenLogs),
         ID_SETTINGS => Some(TrayEvent::OpenSettings),
         ID_ADD_DEVICE => Some(TrayEvent::AddDevice),
+        ID_UPDATE => Some(TrayEvent::OpenUpdate),
         ID_QUIT => Some(TrayEvent::Quit),
         _ => None,
     };
@@ -548,6 +561,11 @@ unsafe fn drain_commands() {
                 let ok = apply_settings(mouse_guard, recall);
                 let _ = reply.send(ok);
             }
+            TrayCmd::Update(u) => INNER.with(|i| {
+                if let Some(inner) = i.borrow_mut().as_mut() {
+                    inner.update = u;
+                }
+            }),
             TrayCmd::Quit => PostQuitMessage(0),
         }
     }

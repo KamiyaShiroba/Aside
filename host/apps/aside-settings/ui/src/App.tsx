@@ -185,6 +185,7 @@ function Shell({ state, send, error }: { state: State; send: (r: Request) => Pro
         <button className="nav-item bottom" aria-current={page === 'general' ? 'page' : undefined} onClick={() => go('general')}>
           <Gear size={16} />
           <span>{t('settings-nav-general')}</span>
+          {state.update?.available && <span className="nav-dot" aria-hidden="true" />}
         </button>
       </nav>
       <main className="content">
@@ -251,7 +252,7 @@ function Shell({ state, send, error }: { state: State; send: (r: Request) => Pro
                   options={[{ value: 'auto', label: t('settings-language-auto') }, ...state.languages.map(l => ({ value: l.tag, label: l.name }))]}
                 />
               </div>
-              <Row title={t('settings-version', { version: state.version })}><span /></Row>
+              <UpdateRow state={state} send={send} />
               <Row title={t('settings-quit')} hint={t('settings-quit.hint')}>
                 <Button variant="danger" size="sm" onClick={() => void send({ op: 'quit' })}>{t('settings-quit')}</Button>
               </Row>
@@ -338,6 +339,51 @@ function PenInputRow({ state, set, send }: { state: State; set: (p: Partial<Sett
         </div>
       )}
     </div>
+  )
+}
+
+/** Version row + manual GitHub Releases check + release notes when an update exists. */
+function UpdateRow({ state, send }: { state: State; send: (r: Request) => Promise<void> }) {
+  const t = useT()
+  const [busy, setBusy] = useState(false)
+  const u = state.update
+  const checking = busy || Boolean(u?.checking)
+  const available = u?.available ?? null
+
+  const hint = checking
+    ? t('settings-update-checking')
+    : available
+      ? t('settings-update-available', { version: available.version })
+      : u?.error
+        ? u.error
+        : u?.checkedAt != null
+          ? t('settings-update-latest')
+          : undefined
+
+  const check = async () => {
+    setBusy(true)
+    try { await send({ op: 'checkUpdate' }) } finally { setBusy(false) }
+  }
+
+  return (
+    <>
+      <Row title={t('settings-version', { version: state.version })} hint={hint}>
+        <Button variant="secondary" size="sm" disabled={checking} onClick={() => void check()}>
+          {checking ? t('settings-update-checking') : t('settings-update-check')}
+        </Button>
+      </Row>
+      {available && (
+        <div className="row stack">
+          <div className="wintab-status">
+            <RowText title={t('settings-update-available', { version: available.version })} />
+            <Button size="sm" onClick={() => void send({ op: 'openUpdate' })}>
+              {t('settings-update-download')}
+            </Button>
+          </div>
+          {available.notes && <div className="update-notes">{available.notes}</div>}
+        </div>
+      )}
+    </>
   )
 }
 

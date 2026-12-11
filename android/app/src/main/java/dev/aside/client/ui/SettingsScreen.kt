@@ -24,12 +24,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -39,9 +44,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.aside.client.Native
 import dev.aside.client.R
+import dev.aside.client.UpdateCheckResult
+import dev.aside.client.UpdateChecker
+import dev.aside.client.UpdateInfo
+import kotlinx.coroutines.launch
 
 @Composable
-fun SettingsScreen() {
+fun SettingsScreen(
+    update: UpdateInfo? = null,
+    onUpdateChange: (UpdateInfo?) -> Unit = {},
+) {
     val context = LocalContext.current
     val appVersion = remember { context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "?" }
     val coreVersion = remember { runCatching { Native.version() }.getOrElse { "—" } }
@@ -94,6 +106,8 @@ fun SettingsScreen() {
                         InfoRow(stringResource(R.string.settings_app_version), appVersion)
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(start = 20.dp))
                         InfoRow(stringResource(R.string.settings_core_version), coreVersion)
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(start = 20.dp))
+                        UpdateCheckRow(update, onUpdateChange)
                     }
                 }
             }
@@ -236,6 +250,85 @@ private fun penActionLabel(a: PenAction) = when (a) {
 @Composable
 private fun SectionTitle(text: String) {
     Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 15.sp, modifier = Modifier.padding(start = 6.dp, top = 8.dp))
+}
+
+@Composable
+private fun UpdateCheckRow(update: UpdateInfo?, onUpdateChange: (UpdateInfo?) -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var checking by remember { mutableStateOf(false) }
+    var statusText by remember { mutableStateOf<String?>(null) }
+    var showDialog by remember { mutableStateOf(false) }
+
+    val latestMsg = stringResource(R.string.settings_update_latest)
+    val failedMsg = stringResource(R.string.settings_update_failed)
+
+    val detail = when {
+        checking -> stringResource(R.string.settings_update_checking)
+        update != null -> stringResource(R.string.settings_update_available, update.version)
+        statusText != null -> statusText!!
+        else -> ""
+    }
+    val detailColor = if (update != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 60.dp).clickable(enabled = !checking) {
+            if (update != null) {
+                showDialog = true
+                return@clickable
+            }
+            checking = true
+            statusText = null
+            scope.launch {
+                when (val r = UpdateChecker.checkNow(context)) {
+                    is UpdateCheckResult.Available -> {
+                        onUpdateChange(r.info)
+                        showDialog = true
+                    }
+                    UpdateCheckResult.UpToDate -> {
+                        onUpdateChange(null)
+                        statusText = latestMsg
+                    }
+                    UpdateCheckResult.Error -> {
+                        statusText = failedMsg
+                    }
+                }
+                checking = false
+            }
+        }.padding(horizontal = 20.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(stringResource(R.string.settings_update_check), fontSize = 16.sp, modifier = Modifier.weight(1f))
+        if (detail.isNotEmpty()) {
+            Text(detail, color = detailColor, fontSize = 15.sp)
+        }
+    }
+
+    if (showDialog && update != null) {
+        AlertDialog(
+            onDismissRequest = { showDialog = false },
+            title = { Text(stringResource(R.string.update_available_title, update.version)) },
+            text = {
+                Text(
+                    update.notes.ifEmpty { stringResource(R.string.update_available_body) },
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDialog = false
+                    UpdateChecker.openReleasePage(context, update.pageUrl)
+                }) {
+                    Text(stringResource(R.string.update_open))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDialog = false }) {
+                    Text(stringResource(R.string.kb_cancel))
+                }
+            },
+        )
+    }
 }
 
 @Composable

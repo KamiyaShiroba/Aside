@@ -30,6 +30,20 @@ export interface Device {
   connected: boolean
 }
 
+export interface UpdateInfo {
+  version: string
+  pageUrl: string
+  downloadUrl?: string
+  notes: string
+}
+
+export interface UpdateState {
+  available: UpdateInfo | null
+  checkedAt: number | null
+  checking: boolean
+  error: string | null
+}
+
 export interface State {
   settings: Settings
   devices: Device[]
@@ -43,6 +57,8 @@ export interface State {
   hdr: { on: boolean } | null
   /** System Wintab provider state (C:\Windows\System32\wintab32.dll). */
   wintab: WintabStatus
+  /** Latest GitHub Releases check state. */
+  update: UpdateState
 }
 
 export type Request =
@@ -57,6 +73,8 @@ export type Request =
   | { op: 'installWintab' }
   | { op: 'uninstallWintab' }
   | { op: 'quit' }
+  | { op: 'checkUpdate' }
+  | { op: 'openUpdate' }
 
 interface Response { ok: boolean; error?: string; state?: State }
 

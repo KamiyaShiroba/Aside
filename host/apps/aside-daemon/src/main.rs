@@ -35,6 +35,7 @@ mod sessions;
 mod strings;
 mod toast;
 mod tray;
+mod update;
 mod usblink;
 mod vdd;
 mod wintab;
@@ -191,7 +192,9 @@ async fn run(log_dir: std::path::PathBuf, silent: bool, pair: bool, quit_signal:
         tray.clone(),
         mgr_tx.clone(),
     ));
-    let api = api::Api::new(settings.clone(), clients.clone(), tray.clone(), tray_tx, v1.clone(), mgr_tx.clone());
+    let updater = update::UpdateChecker::new(tray.clone());
+    updater.spawn_background();
+    let api = api::Api::new(settings.clone(), clients.clone(), tray.clone(), tray_tx, v1.clone(), mgr_tx.clone(), updater.clone());
     let initial_settings = settings.get();
     api.apply(&initial_settings).await;
     let (api_ready_tx, api_ready_rx) = tokio::sync::oneshot::channel();
@@ -355,6 +358,11 @@ async fn run(log_dir: std::path::PathBuf, silent: bool, pair: bool, quit_signal:
                 Some(TrayEvent::DisconnectAll) => { let _ = mgr_tx.send(ManagerCmd::DisconnectAll); }
                 Some(TrayEvent::OpenSettings) => open_settings(&[]),
                 Some(TrayEvent::AddDevice) => open_settings(&["--pair"]),
+                Some(TrayEvent::OpenUpdate) => {
+                    if let Err(e) = updater.open_update_page() {
+                        tracing::warn!("could not open update page: {e:#}");
+                    }
+                }
                 Some(TrayEvent::OpenLogs) => { let _ = std::process::Command::new("explorer").arg(&log_dir).spawn(); }
                 Some(TrayEvent::SetTrusted(id, trusted)) => {
                     let name = clients.list().into_iter().find(|c| c.cert_der_hex == id).map(|c| c.name).unwrap_or_default();

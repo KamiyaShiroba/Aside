@@ -242,4 +242,13 @@
     <string name="quality_good">连接良好</string>
     <string name="quality_reduced">码率已降低</string>
     <string name="quality_poor">连接不佳</string>
+    <string name="update_available_title">有新版本 %1$s</string>
+    <string name="update_available_body">前往发布页查看更新说明并下载。</string>
+    <string name="update_open">前往下载</string>
+    <string name="update_later">稍后</string>
+    <string name="settings_update_check">检查更新</string>
+    <string name="settings_update_checking">正在检查…</string>
+    <string name="settings_update_latest">已是最新版本</string>
+    <string name="settings_update_available">有新版本 %1$s</string>
+    <string name="settings_update_failed">无法连接更新服务器</string>
 </resources>

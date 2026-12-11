@@ -56,9 +56,12 @@ import dev.aside.client.DiscoveredHost
 import dev.aside.client.R
 import dev.aside.client.UsbTether
 import dev.aside.client.rememberUsbTether
+import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.Usb
 import androidx.compose.material3.Button
 import dev.aside.client.Native
+import dev.aside.client.UpdateChecker
+import dev.aside.client.UpdateInfo
 import android.widget.Toast
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.TextButton
@@ -102,7 +105,14 @@ private val MaxContentWidth = 1040.dp
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ComputersScreen(hosts: List<DiscoveredHost>, lan: LocalNetworkPermission, onAdd: () -> Unit, onConnect: (DiscoveredHost) -> Unit) {
+fun ComputersScreen(
+    hosts: List<DiscoveredHost>,
+    lan: LocalNetworkPermission,
+    update: UpdateInfo? = null,
+    onDismissUpdate: () -> Unit = {},
+    onAdd: () -> Unit,
+    onConnect: (DiscoveredHost) -> Unit,
+) {
     val context = LocalContext.current
     var codeFor by remember { mutableStateOf<DiscoveredHost?>(null) }
     var forget by remember { mutableStateOf<Computer?>(null) }
@@ -159,6 +169,9 @@ fun ComputersScreen(hosts: List<DiscoveredHost>, lan: LocalNetworkPermission, on
                     }
                 }
             }
+            if (update != null) {
+                item(key = "app-update") { UpdateCard(update, onLater = onDismissUpdate) }
+            }
             if (!lan.allowed) {
                 item { LocalNetworkCard(lan) }
             } else if (online.isEmpty()) {
@@ -190,6 +203,32 @@ fun ComputersScreen(hosts: List<DiscoveredHost>, lan: LocalNetworkPermission, on
             confirmButton = { TextButton(onClick = { Native.forget(c.id); forget = null }) { Text(stringResource(R.string.computers_forget)) } },
             dismissButton = { TextButton(onClick = { forget = null }) { Text(stringResource(R.string.pair_cancel)) } },
         )
+    }
+}
+
+/** A newer release is available on GitHub Releases: link out to the release page. */
+@Composable
+private fun UpdateCard(info: UpdateInfo, onLater: () -> Unit) {
+    val context = LocalContext.current
+    Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
+        Row(Modifier.padding(horizontal = 20.dp, vertical = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Outlined.SystemUpdate, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp))
+            Spacer(Modifier.width(16.dp))
+            Column(Modifier.weight(1f)) {
+                Text(stringResource(R.string.update_available_title, info.version), fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    info.notes.ifEmpty { stringResource(R.string.update_available_body) },
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 13.sp,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            TextButton(onClick = onLater) { Text(stringResource(R.string.update_later)) }
+            Button(onClick = { UpdateChecker.openReleasePage(context, info.pageUrl) }) { Text(stringResource(R.string.update_open)) }
+        }
     }
 }
 

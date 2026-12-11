@@ -31,7 +31,7 @@ async fn daemon(request: serde_json::Value) -> Result<serde_json::Value, String>
     line.push('\n');
     w.write_all(line.as_bytes()).await.map_err(|e| e.to_string())?;
     let mut resp = String::new();
-    tokio::time::timeout(Duration::from_secs(5), BufReader::new(r).read_line(&mut resp))
+    tokio::time::timeout(Duration::from_secs(25), BufReader::new(r).read_line(&mut resp))
         .await
         .map_err(|_| "daemon did not answer".to_string())?
         .map_err(|e| e.to_string())?;

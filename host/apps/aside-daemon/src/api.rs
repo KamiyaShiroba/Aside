@@ -22,6 +22,7 @@ pub struct Api {
     tray_events: tokio::sync::mpsc::UnboundedSender<TrayEvent>,
     v1: Arc<crate::v1host::V1Host>,
     sessions: tokio::sync::mpsc::UnboundedSender<crate::sessions::ManagerCmd>,
+    updater: crate::update::UpdateChecker,
     recall_ok: Arc<AtomicBool>,
 }
 
@@ -33,8 +34,9 @@ impl Api {
         tray_events: tokio::sync::mpsc::UnboundedSender<TrayEvent>,
         v1: Arc<crate::v1host::V1Host>,
         sessions: tokio::sync::mpsc::UnboundedSender<crate::sessions::ManagerCmd>,
+        updater: crate::update::UpdateChecker,
     ) -> Self {
-        Self { settings, clients, tray, tray_events, v1, sessions, recall_ok: Arc::new(AtomicBool::new(true)) }
+        Self { settings, clients, tray, tray_events, v1, sessions, updater, recall_ok: Arc::new(AtomicBool::new(true)) }
     }
 
     /// Applies settings that take effect immediately (language, mouse guard, shortcut, auto-start).
@@ -93,6 +95,7 @@ impl Api {
             last_paired: self.v1.last_paired().map(|(name, at)| LastPaired { name, at }),
             hdr: self.hdr_switch(),
             wintab: crate::wintab::detect(),
+            update: self.updater.state(),
         }
     }
 
@@ -145,6 +148,12 @@ impl Api {
             Request::Quit => {
                 tracing::info!("quit requested from settings");
                 let _ = self.tray_events.send(TrayEvent::Quit);
+            }
+            Request::CheckUpdate => {
+                self.updater.check(true).await;
+            }
+            Request::OpenUpdate => {
+                self.updater.open_update_page()?;
             }
         }
         Ok(())

@@ -30,6 +30,10 @@ pub enum Request {
     UninstallWintab,
     /// Shuts down Aside (disconnects sessions, removes the tray icon, closes settings).
     Quit,
+    /// Checks GitHub Releases for a newer version immediately.
+    CheckUpdate,
+    /// Opens the latest release download/info page in the default browser.
+    OpenUpdate,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -97,6 +101,41 @@ pub struct State {
     /// System Wintab provider state (`C:\Windows\System32\wintab32.dll`, M5.4).
     #[serde(default)]
     pub wintab: WintabStatus,
+    /// Latest update check state (design §12.3).
+    #[serde(default)]
+    pub update: UpdateState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInfo {
+    /// Latest release version without leading 'v', e.g. "0.2.0".
+    pub version: String,
+    /// GitHub Releases page URL (`html_url`).
+    pub page_url: String,
+    /// Direct Windows installer asset URL when present on the release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
+    /// Release notes summary.
+    #[serde(default)]
+    pub notes: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateState {
+    /// Set when a release newer than this app is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available: Option<UpdateInfo>,
+    /// Unix seconds of the last completed check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<u64>,
+    /// True while a check is currently running.
+    #[serde(default)]
+    pub checking: bool,
+    /// Non-empty when the most recent manual check failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,5 +178,7 @@ mod tests {
         assert!(matches!(r, Request::SetSettings { settings } if !settings.mouse_guard && settings.trackpad_speed == 1.0));
         assert_eq!(serde_json::to_string(&Request::GetState).unwrap(), r#"{"op":"getState"}"#);
         assert_eq!(serde_json::to_string(&Request::Quit).unwrap(), r#"{"op":"quit"}"#);
+        assert_eq!(serde_json::to_string(&Request::CheckUpdate).unwrap(), r#"{"op":"checkUpdate"}"#);
+        assert_eq!(serde_json::to_string(&Request::OpenUpdate).unwrap(), r#"{"op":"openUpdate"}"#);
     }
 }

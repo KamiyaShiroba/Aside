@@ -61,6 +61,7 @@ html.no-glass body { background: var(--solid-window); }
 .nav-group-head[aria-expanded="false"] .chev { transform: rotate(0deg); }
 .nav-item { padding-left: 40px; }
 .nav-item.bottom { padding-left: 12px; }
+.nav-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); flex: none; }
 .nav-item[aria-current="page"] { background: var(--selected); }
 .nav-item[aria-current="page"]::before { content: ""; position: absolute; left: 0; top: 10px; bottom: 10px; width: 3px; border-radius: 2px; background: var(--accent); }
 .sidebar .spacer { flex: 1; }
@@ -102,6 +103,7 @@ html.no-glass body { background: var(--solid-window); }
 .row-title { font-weight: 500; }
 .row-hint { margin-top: 3px; font-size: 12.5px; color: var(--text-2); line-height: 1.45; }
 .wintab-status { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.update-notes { font-size: 12.5px; color: var(--text-2); line-height: 1.5; white-space: pre-wrap; max-height: 180px; overflow-y: auto; }
 
 .offline { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; flex: 1; padding: 40px; text-align: center; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }

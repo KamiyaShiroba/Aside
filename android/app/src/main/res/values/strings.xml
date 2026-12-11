@@ -243,4 +243,13 @@
     <string name="quality_good">Connection good</string>
     <string name="quality_reduced">Bitrate lowered</string>
     <string name="quality_poor">Connection poor</string>
+    <string name="update_available_title">Version %1$s available</string>
+    <string name="update_available_body">Open the release page to view release notes and download.</string>
+    <string name="update_open">Open download page</string>
+    <string name="update_later">Later</string>
+    <string name="settings_update_check">Check for updates</string>
+    <string name="settings_update_checking">Checking…</string>
+    <string name="settings_update_latest">Up to date</string>
+    <string name="settings_update_available">Version %1$s available</string>
+    <string name="settings_update_failed">Could not reach the update server</string>
 </resources>
