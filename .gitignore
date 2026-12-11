@@ -1,5 +1,9 @@
 host/target/
 .local/
+dist/
 *.h264
 *.h265
 *.ivf
+*.keystore
+*.jks
+android/keystore.properties

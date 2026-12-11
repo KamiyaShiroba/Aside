@@ -186,7 +186,7 @@ mod tests {
     fn qr_roundtrip_and_proof() {
         let w = PairingWindow::new();
         assert_eq!(w.code.len(), 6);
-        let p = QrPayload { host_id: "H-1".into(), name: "OMEN 10".into(), addrs: vec!["192.168.5.31".parse().unwrap()], port: 47150, fingerprint: "ab".repeat(32), secret: w.secret.to_vec() };
+        let p = QrPayload { host_id: "H-1".into(), name: "MY-PC".into(), addrs: vec!["192.168.1.20".parse().unwrap()], port: 47150, fingerprint: "ab".repeat(32), secret: w.secret.to_vec() };
         let uri = p.to_uri();
         assert!(uri.starts_with("aside://pair?v=1&"), "{uri}");
         assert_eq!(QrPayload::parse(&uri).unwrap(), p);

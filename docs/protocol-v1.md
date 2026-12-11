@@ -36,7 +36,7 @@
 
 ```json
 { "t": "hello", "proto": 1, "app": "0.1.0", "deviceId": "…", "deviceName": "Xiaomi Pad 8", "caps": [] }
-{ "t": "welcome", "proto": 1, "host": "0.0.0", "hostId": "…", "hostName": "OMEN10-KAMIYA", "paired": false, "trusted": false, "inputBlocked": false, "caps": [] }
+{ "t": "welcome", "proto": 1, "host": "0.1.0", "hostId": "…", "hostName": "MY-PC", "paired": false, "trusted": false, "inputBlocked": false, "caps": [] }
 { "t": "error", "code": "protoUnsupported", "message": "…" }
 ```
 

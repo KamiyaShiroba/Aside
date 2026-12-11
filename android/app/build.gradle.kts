@@ -21,11 +21,24 @@ android {
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 
+    signingConfigs {
+        val ksPropsFile = rootProject.file("keystore.properties")
+        if (ksPropsFile.exists()) {
+            val ksProps = Properties().apply { ksPropsFile.inputStream().use { load(it) } }
+            create("release") {
+                storeFile = rootProject.file(ksProps.getProperty("storeFile"))
+                storePassword = ksProps.getProperty("storePassword")
+                keyAlias = ksProps.getProperty("keyAlias")
+                keyPassword = ksProps.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Dev builds are signed with the debug key until a release key exists.
-            signingConfig = signingConfigs.getByName("debug")
+            // Uses android/keystore.properties when present; falls back to debug signing for dev builds.
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
 
