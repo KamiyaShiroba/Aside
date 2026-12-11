@@ -60,9 +60,32 @@ fn started_for_pairing() -> bool {
     START_PAIRING.swap(false, Ordering::Relaxed)
 }
 
+/// Exits the settings window as soon as `Aside.exe` signals its shutdown event.
+fn watch_daemon_quit(app: tauri::AppHandle) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+    let name: Vec<u16> = aside_proto::daemon_api::QUIT_EVENT_NAME.encode_utf16().chain([0]).collect();
+    unsafe {
+        let Ok(h) = CreateEventW(None, true, false, PCWSTR(name.as_ptr())) else { return };
+        let res = WaitForSingleObject(h, INFINITE);
+        let _ = CloseHandle(h);
+        if res == WAIT_OBJECT_0 {
+            app.exit(0);
+        }
+    }
+}
+
 fn main() {
     START_PAIRING.store(std::env::args().any(|a| a == "--pair"), Ordering::Relaxed);
     tauri::Builder::default()
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let _ = std::thread::Builder::new()
+                .name("aside-quit-watch".into())
+                .spawn(move || watch_daemon_quit(handle));
+            Ok(())
+        })
         // A second launch (tray "Settings…" again) just brings the window forward.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if let Some(w) = app.get_webview_window("main") {

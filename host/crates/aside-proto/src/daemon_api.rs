@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::settings::Settings;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\aside-daemon";
+/// Manual-reset Win32 event signalled by `Aside.exe` when shutting down so `aside-settings.exe`
+/// closes with it instead of staying open offline.
+pub const QUIT_EVENT_NAME: &str = r"Local\AsideDaemonQuit";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -25,6 +28,8 @@ pub enum Request {
     InstallWintab,
     /// Removes Aside's wintab32.dll from System32 (only if it belongs to Aside).
     UninstallWintab,
+    /// Shuts down Aside (disconnects sessions, removes the tray icon, closes settings).
+    Quit,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -133,5 +138,6 @@ mod tests {
         let r: Request = serde_json::from_str(r#"{"op":"setSettings","settings":{"mouseGuard":false}}"#).unwrap();
         assert!(matches!(r, Request::SetSettings { settings } if !settings.mouse_guard && settings.trackpad_speed == 1.0));
         assert_eq!(serde_json::to_string(&Request::GetState).unwrap(), r#"{"op":"getState"}"#);
+        assert_eq!(serde_json::to_string(&Request::Quit).unwrap(), r#"{"op":"quit"}"#);
     }
 }

@@ -133,13 +133,13 @@ pub fn detect() -> WintabStatus {
     WintabStatus::NotInstalled
 }
 
-/// Locates Aside's bundled `wintab32.dll` next to `aside-daemon.exe`.
+/// Locates Aside's bundled `wintab32.dll` next to `Aside.exe`.
 fn bundled_dll() -> Result<PathBuf> {
-    let exe = std::env::current_exe().context("finding aside-daemon.exe")?;
-    let dir = exe.parent().context("finding aside-daemon directory")?;
+    let exe = std::env::current_exe().context("finding Aside.exe")?;
+    let dir = exe.parent().context("finding Aside directory")?;
     let dll = dir.join("wintab32.dll");
     if !dll.is_file() {
-        bail!("wintab32.dll not found next to aside-daemon.exe ({})", dll.display());
+        bail!("wintab32.dll not found next to Aside.exe ({})", dll.display());
     }
     if inspect_dll(&dll) != WintabStatus::Installed {
         bail!("{} is not Aside's wintab32.dll", dll.display());

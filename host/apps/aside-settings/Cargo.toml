@@ -35,6 +35,8 @@ features = [
     "UI_Composition_Desktop",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_Security",
+    "Win32_System_Threading",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Composition",
 ]

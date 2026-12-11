@@ -27,11 +27,13 @@ use {
 };
 
 mod api;
+mod autostart;
 mod v1host;
 mod desktop;
 mod edid;
 mod sessions;
 mod strings;
+mod toast;
 mod tray;
 mod usblink;
 mod vdd;
@@ -71,6 +73,38 @@ fn single_instance() -> bool {
     }
 }
 
+/// Manual-reset Win32 event signalled when the daemon exits so `aside-settings.exe` closes too.
+struct QuitSignal(windows::Win32::Foundation::HANDLE);
+
+impl QuitSignal {
+    fn create() -> Option<Self> {
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Threading::{CreateEventW, ResetEvent};
+        let name: Vec<u16> = aside_proto::daemon_api::QUIT_EVENT_NAME.encode_utf16().chain([0]).collect();
+        unsafe {
+            let h = CreateEventW(None, true, false, PCWSTR(name.as_ptr())).ok()?;
+            let _ = ResetEvent(h);
+            Some(Self(h))
+        }
+    }
+
+    fn signal(&self) {
+        use windows::Win32::System::Threading::SetEvent;
+        unsafe {
+            let _ = SetEvent(self.0);
+        }
+    }
+}
+
+impl Drop for QuitSignal {
+    fn drop(&mut self) {
+        self.signal();
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
 fn message_box(text: &str) {
     use windows::core::{w, PCWSTR};
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
@@ -98,12 +132,23 @@ async fn main() -> Result<()> {
         use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let silent = args.iter().any(|a| a == "--silent");
+    let pair = args.iter().any(|a| a == "--pair");
+
     let log_dir = init_logging();
+    toast::init();
     if !single_instance() {
-        message_box(&strings::s("dialog-already-running"));
+        // Already running in the tray: bring up the settings window instead of showing a dialog.
+        if pair {
+            open_settings(&["--pair"]);
+        } else if !silent {
+            open_settings(&[]);
+        }
         return Ok(());
     }
-    if let Err(e) = run(log_dir).await {
+    let _quit_signal = QuitSignal::create();
+    if let Err(e) = run(log_dir, silent, pair, &_quit_signal).await {
         tracing::error!("daemon failed: {e:#}");
         message_box(&format!("Aside: {e:#}"));
         return Err(e);
@@ -111,7 +156,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn run(log_dir: std::path::PathBuf) -> Result<()> {
+async fn run(log_dir: std::path::PathBuf, silent: bool, pair: bool, quit_signal: &Option<QuitSignal>) -> Result<()> {
     // Same data folder as the M1 dev host, so already-paired tablets stay paired.
     let dir = data_dir("devhost");
     let identity = Arc::new(Identity::load_or_create(&dir)?);
@@ -135,7 +180,7 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
     }
 
     let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<TrayEvent>();
-    let tray = Tray::start(tray_tx);
+    let tray = Tray::start(tray_tx.clone());
     // Commands to the session manager (started further down).
     let (mgr_tx, mgr_rx) = mpsc::unbounded_channel::<ManagerCmd>();
     let v1 = Arc::new(v1host::V1Host::new(
@@ -146,14 +191,22 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
         tray.clone(),
         mgr_tx.clone(),
     ));
-    let api = api::Api::new(settings.clone(), clients.clone(), tray.clone(), v1.clone(), mgr_tx.clone());
-    api.apply(&settings.get()).await;
+    let api = api::Api::new(settings.clone(), clients.clone(), tray.clone(), tray_tx, v1.clone(), mgr_tx.clone());
+    let initial_settings = settings.get();
+    api.apply(&initial_settings).await;
+    let (api_ready_tx, api_ready_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         // Streaming still works without it; only the settings app can't connect.
-        if let Err(e) = api::serve(api).await {
+        if let Err(e) = api::serve(api, Some(api_ready_tx)).await {
             tracing::error!("settings API stopped: {e:#}");
         }
     });
+    let _ = api_ready_rx.await;
+    if pair {
+        open_settings(&["--pair"]);
+    } else if !silent && !initial_settings.silent_start {
+        open_settings(&[]);
+    }
 
     let codecs = SCM_H264 | SCM_HEVC;
     let cfg = HostConfig { hostname: hostname.clone(), http_port: 47989, https_port: 47984, codec_support: codecs };
@@ -318,7 +371,10 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
                     }
                 }
                 Some(TrayEvent::Quit) | None => {
-                    tracing::info!("quit from tray");
+                    tracing::info!("quit requested");
+                    if let Some(q) = quit_signal {
+                        q.signal();
+                    }
                     let _ = mgr_tx.send(ManagerCmd::Shutdown);
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), &mut manager).await;
                     break;
@@ -326,6 +382,9 @@ async fn run(log_dir: std::path::PathBuf) -> Result<()> {
             },
             _ = tokio::signal::ctrl_c() => {
                 tracing::info!("shutting down");
+                if let Some(q) = quit_signal {
+                    q.signal();
+                }
                 let _ = mgr_tx.send(ManagerCmd::Shutdown);
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(3), &mut manager).await;
                 break;

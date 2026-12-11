@@ -17,6 +17,8 @@ export interface Settings {
   trackpadSpeed: number
   penCursor: PenCursor
   penInput: PenInput
+  autoStart: boolean
+  silentStart: boolean
 }
 
 export interface Device {
@@ -54,6 +56,7 @@ export type Request =
   | { op: 'setHdr'; on: boolean }
   | { op: 'installWintab' }
   | { op: 'uninstallWintab' }
+  | { op: 'quit' }
 
 interface Response { ok: boolean; error?: string; state?: State }
 

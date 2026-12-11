@@ -143,7 +143,13 @@ settings-shortcut-failed = Couldn't register this shortcut; another app may be u
 
 settings-language = Language
 settings-language-auto = Same as Windows
+settings-auto-start = Start with Windows
+    .hint = Runs in the tray after you sign in to Windows
+settings-silent-start = Start minimized to tray
+    .hint = Does not open the settings window when { -brand } starts
 settings-version = Version { $version }
+settings-quit = Quit { -brand }
+    .hint = Stops the background service and disconnects the virtual display
 dialog-route-title = { -brand }
 dialog-route-main = USB tethering from the tablet may take over this PC's internet
 dialog-route-prompt = Requires administrator approval. Afterwards this PC reaches the internet only through its own network.

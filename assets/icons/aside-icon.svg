@@ -1,0 +1,31 @@
+<svg width="512" height="512" viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="aside-main" x1="8" y1="22" x2="36.8" y2="106" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3BC177"/>
+      <stop offset="100%" stop-color="#228751"/>
+    </linearGradient>
+    <linearGradient id="aside-sub" x1="86" y1="42" x2="103" y2="106" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#D8F3E4"/>
+    </linearGradient>
+    <filter id="aside-sh-main" x="-22%" y="-18%" width="144%" height="150%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2" flood-color="#07150E" flood-opacity="0.16"/>
+      <feDropShadow dx="0" dy="8" stdDeviation="6.5" flood-color="#07150E" flood-opacity="0.24"/>
+    </filter>
+    <filter id="aside-sh-sub" x="-28%" y="-20%" width="156%" height="152%">
+      <feDropShadow dx="0" dy="2" stdDeviation="1.8" flood-color="#07150E" flood-opacity="0.18"/>
+      <feDropShadow dx="0" dy="7" stdDeviation="5.5" flood-color="#07150E" flood-opacity="0.26"/>
+    </filter>
+  </defs>
+  <!-- Primary display -->
+  <g filter="url(#aside-sh-main)">
+    <rect x="8" y="22" width="72" height="84" rx="13" fill="url(#aside-main)"/>
+    <rect x="8.75" y="22.75" width="70.5" height="82.5" rx="12.25" stroke="#FFFFFF" stroke-opacity="0.38" stroke-width="1.5"/>
+  </g>
+  <!-- Secondary tablet display -->
+  <g filter="url(#aside-sh-sub)">
+    <rect x="86" y="42" width="34" height="64" rx="9.5" fill="url(#aside-sub)"/>
+    <rect x="86.75" y="42.75" width="32.5" height="62.5" rx="8.75" stroke="#228751" stroke-opacity="0.22" stroke-width="1.5"/>
+    <rect x="97.5" y="98.5" width="11" height="2.4" rx="1.2" fill="#2EA062" fill-opacity="0.72"/>
+  </g>
+</svg>

@@ -116,6 +116,10 @@ pub struct Settings {
     pub trackpad_speed: f32,
     pub pen_cursor: PenCursorSetting,
     pub pen_input: PenInputSetting,
+    /// Launch Aside automatically when signing in to Windows (`HKCU\...\Run`, `--silent`).
+    pub auto_start: bool,
+    /// When starting Aside manually, stay in the tray without opening the settings window.
+    pub silent_start: bool,
 }
 
 impl Default for Settings {
@@ -127,6 +131,8 @@ impl Default for Settings {
             trackpad_speed: 1.0,
             pen_cursor: PenCursorSetting::System,
             pen_input: PenInputSetting::WindowsInk,
+            auto_start: false,
+            silent_start: false,
         }
     }
 }

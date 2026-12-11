@@ -6,6 +6,10 @@ license.workspace = true
 publish.workspace = true
 description = "Always-running Aside host: discovery, pairing, RTSP, tray; starts aside-session per connection"
 
+[[bin]]
+name = "Aside"
+path = "src/main.rs"
+
 [features]
 # Moonlight (GameStream) compatibility: developer builds only (design §5.1).
 gamestream-compat = []
@@ -49,4 +53,7 @@ features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_System_WinRT",
+    "Data_Xml_Dom",
+    "UI_Notifications",
 ]

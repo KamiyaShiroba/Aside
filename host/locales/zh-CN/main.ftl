@@ -143,7 +143,13 @@ settings-shortcut-failed = 这个组合键注册失败，可能已被其他软�
 
 settings-language = 语言
 settings-language-auto = 跟随系统
+settings-auto-start = 开机时自动启动
+    .hint = 登录 Windows 后在托盘自动运行
+settings-silent-start = 静默启动
+    .hint = 打开 { -brand } 时不显示设置窗口，只在托盘运行
 settings-version = 版本 { $version }
+settings-quit = 退出 { -brand }
+    .hint = 关闭后台服务并断开当前副屏
 dialog-route-title = { -brand }
 dialog-route-main = 平板的 USB 网络共享可能接管电脑上网
 dialog-route-prompt = 继续后需要管理员确认。之后电脑上网只走原来的网络。

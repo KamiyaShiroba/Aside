@@ -1,9 +1,64 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- A monitor outline with a stand, inside the 66dp safe zone of the 108dp canvas. -->
+<!-- Aside A1 side-by-side dual screens inside the 66dp safe zone of the 108dp adaptive icon canvas. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="108dp" android:height="108dp"
-    android:viewportWidth="108" android:viewportHeight="108">
-    <path android:fillColor="#FFFFFF"
-        android:pathData="M34,36h40a4,4 0 0 1 4,4v24a4,4 0 0 1 -4,4H34a4,4 0 0 1 -4,-4V40a4,4 0 0 1 4,-4zM36,42v20h36V42z" />
-    <path android:fillColor="#FFFFFF" android:pathData="M46,72h16v4H46z" />
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Soft contact shadows -->
+    <path
+        android:fillColor="#2007150E"
+        android:pathData="M29,33.5 L57,33.5 A6.5,6.5 0 0 1 63.5,40 L63.5,73.5 A6.5,6.5 0 0 1 57,80 L29,80 A6.5,6.5 0 0 1 22.5,73.5 L22.5,40 A6.5,6.5 0 0 1 29,33.5 Z" />
+    <path
+        android:fillColor="#2207150E"
+        android:pathData="M71.5,44.5 L80.5,44.5 A5,5 0 0 1 85.5,49.5 L85.5,75 A5,5 0 0 1 80.5,80 L71.5,80 A5,5 0 0 1 66.5,75 L66.5,49.5 A5,5 0 0 1 71.5,44.5 Z" />
+
+    <!-- Primary display (Aside emerald green gradient) -->
+    <path
+        android:pathData="M29,31 L57,31 A6.5,6.5 0 0 1 63.5,37.5 L63.5,70.5 A6.5,6.5 0 0 1 57,77 L29,77 A6.5,6.5 0 0 1 22.5,70.5 L22.5,37.5 A6.5,6.5 0 0 1 29,31 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="22.5"
+                android:startY="31"
+                android:endX="42"
+                android:endY="77"
+                android:type="linear">
+                <item android:offset="0" android:color="#FF3BC177" />
+                <item android:offset="1" android:color="#FF228751" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#5CFFFFFF"
+        android:strokeWidth="0.9"
+        android:pathData="M29,31.45 L57,31.45 A6.05,6.05 0 0 1 63.05,37.5 L63.05,70.5 A6.05,6.05 0 0 1 57,76.55 L29,76.55 A6.05,6.05 0 0 1 22.95,70.5 L22.95,37.5 A6.05,6.05 0 0 1 29,31.45 Z" />
+
+    <!-- Secondary tablet display (jade-white gradient) -->
+    <path
+        android:pathData="M71.5,42 L80.5,42 A5,5 0 0 1 85.5,47 L85.5,72 A5,5 0 0 1 80.5,77 L71.5,77 A5,5 0 0 1 66.5,72 L66.5,47 A5,5 0 0 1 71.5,42 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="66.5"
+                android:startY="42"
+                android:endX="76"
+                android:endY="77"
+                android:type="linear">
+                <item android:offset="0" android:color="#FFFFFFFF" />
+                <item android:offset="1" android:color="#FFD8F3E4" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#38228751"
+        android:strokeWidth="0.9"
+        android:pathData="M71.5,42.45 L80.5,42.45 A4.55,4.55 0 0 1 85.05,47 L85.05,72 A4.55,4.55 0 0 1 80.5,76.55 L71.5,76.55 A4.55,4.55 0 0 1 66.95,72 L66.95,47 A4.55,4.55 0 0 1 71.5,42.45 Z" />
+
+    <!-- Subtle tablet gesture bar -->
+    <path
+        android:fillColor="#B82EA062"
+        android:pathData="M73.5,72.6 L78.5,72.6 A0.7,0.7 0 0 1 79.2,73.3 A0.7,0.7 0 0 1 78.5,74 L73.5,74 A0.7,0.7 0 0 1 72.8,73.3 A0.7,0.7 0 0 1 73.5,72.6 Z" />
 </vector>

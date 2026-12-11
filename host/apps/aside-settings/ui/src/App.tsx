@@ -65,6 +65,7 @@ export default function App() {
       setOffline(false)
       setError(null)
     } catch (e) {
+      if (req.op === 'quit') return
       const msg = String(e)
       if (req.op === 'getState' || msg.includes('not reachable')) setOffline(true)
       else setError(msg)
@@ -104,7 +105,22 @@ function TitleBar() {
   }, [t])
   return (
     <header className="titlebar" data-tauri-drag-region>
-      <span className="app-mark" aria-hidden="true"><Monitor size={11} strokeWidth={2.5} /></span>
+      <span className="app-mark" aria-hidden="true">
+        <svg viewBox="0 0 128 128" width="18" height="18" fill="none">
+          <defs>
+            <linearGradient id="tb-main" x1="8" y1="22" x2="36.8" y2="106" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stopColor="#3BC177" />
+              <stop offset="100%" stopColor="#228751" />
+            </linearGradient>
+            <linearGradient id="tb-sub" x1="86" y1="42" x2="103" y2="106" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stopColor="#FFFFFF" />
+              <stop offset="100%" stopColor="#D8F3E4" />
+            </linearGradient>
+          </defs>
+          <rect x="8" y="22" width="72" height="84" rx="14" fill="url(#tb-main)" />
+          <rect x="86" y="42" width="34" height="64" rx="10" fill="url(#tb-sub)" stroke="#228751" strokeOpacity="0.28" strokeWidth="3" />
+        </svg>
+      </span>
       <span className="titlebar-text" data-tauri-drag-region>{t('settings-title')}</span>
       <div className="window-buttons">
         <button aria-label={t('settings-window-minimize')} title={t('settings-window-minimize')} onClick={() => void appWindow.minimize()}><Minus size={16} strokeWidth={1.5} /></button>
@@ -221,6 +237,12 @@ function Shell({ state, send, error }: { state: State; send: (r: Request) => Pro
           {page === 'shortcuts' && <Shortcuts state={state} set={set} />}
           {page === 'general' && (
             <List>
+              <Row title={t('settings-auto-start')} hint={t('settings-auto-start.hint')}>
+                <Switch aria-label={t('settings-auto-start')} checked={state.settings.autoStart} onCheckedChange={v => set({ autoStart: v })} />
+              </Row>
+              <Row title={t('settings-silent-start')} hint={t('settings-silent-start.hint')}>
+                <Switch aria-label={t('settings-silent-start')} checked={state.settings.silentStart} onCheckedChange={v => set({ silentStart: v })} />
+              </Row>
               <div className="row stack">
                 <Select
                   label={t('settings-language')}
@@ -230,6 +252,9 @@ function Shell({ state, send, error }: { state: State; send: (r: Request) => Pro
                 />
               </div>
               <Row title={t('settings-version', { version: state.version })}><span /></Row>
+              <Row title={t('settings-quit')} hint={t('settings-quit.hint')}>
+                <Button variant="danger" size="sm" onClick={() => void send({ op: 'quit' })}>{t('settings-quit')}</Button>
+              </Row>
             </List>
           )}
         </div>

@@ -42,7 +42,7 @@ html.no-glass body { background: var(--solid-window); }
 
 /* Title bar */
 .titlebar { display: flex; align-items: center; height: 40px; flex: none; padding-left: 14px; gap: 10px; }
-.app-mark { display: grid; place-items: center; width: 18px; height: 18px; border-radius: 5px; background: var(--tile); color: white; }
+.app-mark { display: grid; place-items: center; width: 18px; height: 18px; }
 .titlebar-text { flex: 1; font-size: 12px; }
 .window-buttons { display: flex; align-self: stretch; }
 .window-buttons button { display: grid; place-items: center; width: 46px; border: 0; background: transparent; color: var(--foreground); cursor: default; }

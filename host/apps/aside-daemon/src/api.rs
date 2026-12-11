@@ -12,35 +12,48 @@ use aside_proto::settings::{Settings, SettingsStore};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 
-use crate::tray::{Tray, TrayCmd};
+use crate::tray::{Tray, TrayCmd, TrayEvent};
 
 #[derive(Clone)]
 pub struct Api {
     pub settings: Arc<SettingsStore>,
     pub clients: Arc<ClientStore>,
     pub tray: Tray,
+    tray_events: tokio::sync::mpsc::UnboundedSender<TrayEvent>,
     v1: Arc<crate::v1host::V1Host>,
     sessions: tokio::sync::mpsc::UnboundedSender<crate::sessions::ManagerCmd>,
     recall_ok: Arc<AtomicBool>,
 }
 
 impl Api {
-    pub fn new(settings: Arc<SettingsStore>, clients: Arc<ClientStore>, tray: Tray, v1: Arc<crate::v1host::V1Host>, sessions: tokio::sync::mpsc::UnboundedSender<crate::sessions::ManagerCmd>) -> Self {
-        Self { settings, clients, tray, v1, sessions, recall_ok: Arc::new(AtomicBool::new(true)) }
+    pub fn new(
+        settings: Arc<SettingsStore>,
+        clients: Arc<ClientStore>,
+        tray: Tray,
+        tray_events: tokio::sync::mpsc::UnboundedSender<TrayEvent>,
+        v1: Arc<crate::v1host::V1Host>,
+        sessions: tokio::sync::mpsc::UnboundedSender<crate::sessions::ManagerCmd>,
+    ) -> Self {
+        Self { settings, clients, tray, tray_events, v1, sessions, recall_ok: Arc::new(AtomicBool::new(true)) }
     }
 
-    /// Applies settings that take effect immediately (language, mouse guard, shortcut).
+    /// Applies settings that take effect immediately (language, mouse guard, shortcut, auto-start).
     pub async fn apply(&self, s: &Settings) {
         let lang = aside_i18n::set_language(s.language.as_deref());
         let ok = self.tray.apply(s.mouse_guard, s.recall_hotkey.clone()).await;
         self.recall_ok.store(ok, Ordering::Relaxed);
+        if let Err(e) = crate::autostart::set_enabled(s.auto_start) {
+            tracing::warn!("could not update auto-start: {e:#}");
+        }
         tracing::info!(
-            "settings applied: language {lang}, mouse guard {}, recall {}, trackpad x{}, pen cursor {:?}, pen input {:?}",
+            "settings applied: language {lang}, mouse guard {}, recall {}, trackpad x{}, pen cursor {:?}, pen input {:?}, auto start {}, silent start {}",
             s.mouse_guard,
             s.recall_hotkey.as_ref().map(|h| h.label()).unwrap_or_else(|| "off".into()),
             s.trackpad_speed,
             s.pen_cursor,
-            s.pen_input
+            s.pen_input,
+            s.auto_start,
+            s.silent_start
         );
     }
 
@@ -87,6 +100,7 @@ impl Api {
         match req {
             Request::GetState => {}
             Request::SetSettings { settings } => {
+                crate::autostart::set_enabled(settings.auto_start)?;
                 let s = self.settings.set(settings)?;
                 self.apply(&s).await;
                 let _ = self.sessions.send(crate::sessions::ManagerCmd::InputChanged);
@@ -127,6 +141,10 @@ impl Api {
                 anyhow::ensure!(self.clients.unpair(&id)?, "unknown device");
                 tracing::info!("unpaired {} (from settings)", name.unwrap_or_default());
                 self.sync_devices();
+            }
+            Request::Quit => {
+                tracing::info!("quit requested from settings");
+                let _ = self.tray_events.send(TrayEvent::Quit);
             }
         }
         Ok(())
@@ -170,10 +188,13 @@ async fn serve_client(api: Api, pipe: NamedPipeServer) -> Result<()> {
     Ok(())
 }
 
-pub async fn serve(api: Api) -> Result<()> {
+pub async fn serve(api: Api, ready: Option<tokio::sync::oneshot::Sender<()>>) -> Result<()> {
     // first_pipe_instance: fail instead of joining a pipe someone else created first.
     let mut server = ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).create(PIPE_NAME).context("creating the settings pipe")?;
     tracing::info!("settings API on {PIPE_NAME}");
+    if let Some(tx) = ready {
+        let _ = tx.send(());
+    }
     loop {
         server.connect().await?;
         let client = server;

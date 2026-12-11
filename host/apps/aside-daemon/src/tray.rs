@@ -282,7 +282,8 @@ fn tooltip(st: &TrayState) -> String {
     }
     match st.connected.len() {
         0 => format!("Aside - {}", &s::s("tray-idle")),
-        _ => format!("Aside - {}: {}", &s::s("tray-connected"), st.connected.join(", ")),
+        1 => format!("Aside - {}: {}", &s::s("tray-connected"), st.connected[0]),
+        n => format!("Aside - {} ({n}): {}", &s::s("tray-connected"), st.connected.join(", ")),
     }
 }
 
@@ -309,6 +310,20 @@ unsafe fn set_state(st: TrayState) {
     }
     set_state_inner(st);
     apply_guard();
+}
+
+unsafe fn refresh_icon() {
+    INNER.with(|i| {
+        let mut b = i.borrow_mut();
+        let Some(inner) = b.as_mut() else { return };
+        let old = inner.icon;
+        inner.icon = make_icon(&inner.state);
+        let mut d = nid(inner.hwnd);
+        d.uFlags = NIF_ICON;
+        d.hIcon = inner.icon;
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+        let _ = DestroyIcon(old);
+    });
 }
 
 unsafe fn set_state_inner(st: TrayState) {
@@ -339,16 +354,47 @@ unsafe fn fix_route(if_index: u32) {
     tracing::info!("route fix for interface {if_index}: ShellExecute returned {}", r.0 as isize);
 }
 
+unsafe fn load_app_balloon_icon() -> HICON {
+    let hinst = GetModuleHandleW(None).unwrap_or_default();
+    LoadImageW(Some(hinst.into()), PCWSTR(1 as *const u16), IMAGE_ICON, 48, 48, LR_DEFAULTCOLOR)
+        .ok()
+        .map(|h| HICON(h.0))
+        .unwrap_or_default()
+}
+
 unsafe fn notify(title: &str, body: &str) {
+    match crate::toast::show(title, body) {
+        Ok(()) => {
+            tracing::info!("notification shown (toast): {title} — {body}");
+            return;
+        }
+        Err(e) => {
+            tracing::warn!("toast notification failed ({e:#}); falling back to tray balloon");
+        }
+    }
     INNER.with(|i| {
         let b = i.borrow();
         let Some(inner) = b.as_ref() else { return };
+        let balloon = load_app_balloon_icon();
         let mut d = nid(inner.hwnd);
         d.uFlags = NIF_INFO;
         d.szInfoTitle = wide(title);
         d.szInfo = wide(body);
-        d.dwInfoFlags = NIIF_INFO;
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+        if !balloon.is_invalid() {
+            d.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
+            d.hBalloonIcon = balloon;
+        } else {
+            d.dwInfoFlags = NIIF_INFO;
+        }
+        let ok = Shell_NotifyIconW(NIM_MODIFY, &d).as_bool();
+        if !balloon.is_invalid() {
+            let _ = DestroyIcon(balloon);
+        }
+        if ok {
+            tracing::info!("notification shown (balloon): {title} — {body}");
+        } else {
+            tracing::warn!("tray balloon notification failed: {title} — {body}");
+        }
     });
 }
 
@@ -542,6 +588,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_DISPLAYCHANGE => {
                 refresh_virtual_display();
+                refresh_icon();
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_SETTINGCHANGE => {
+                // System taskbar light/dark theme or DPI metric changed.
+                refresh_icon();
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_TIMER if wp.0 == TIMER_FULLSCREEN => {
@@ -553,62 +605,131 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     }
 }
 
-// Icon drawing
+// Icon drawing (Concept A side-by-side dual screens, high-DPI & light/dark taskbar aware)
 
-const DIGITS: [[u8; 5]; 10] = [
-    [0b111, 0b101, 0b101, 0b101, 0b111],
-    [0b010, 0b110, 0b010, 0b010, 0b111],
-    [0b111, 0b001, 0b111, 0b100, 0b111],
-    [0b111, 0b001, 0b111, 0b001, 0b111],
-    [0b101, 0b101, 0b111, 0b001, 0b001],
-    [0b111, 0b100, 0b111, 0b001, 0b111],
-    [0b111, 0b100, 0b111, 0b101, 0b111],
-    [0b111, 0b001, 0b010, 0b010, 0b010],
-    [0b111, 0b101, 0b111, 0b101, 0b111],
-    [0b111, 0b101, 0b111, 0b001, 0b111],
-];
-
-/// 32x32 premultiplied BGRA: a coloured disc (status) with the connection count in white.
-pub fn icon_pixels(st: &TrayState) -> Vec<u8> {
-    const N: usize = 32;
-    let (r, g, b) = if st.error.is_some() {
-        (207u8, 34u8, 46u8)
-    } else if st.connected.is_empty() {
-        (128, 128, 128)
-    } else if st.degraded {
-        (210, 153, 34)
-    } else {
-        (46, 160, 67)
+fn taskbar_is_light() -> bool {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let mut val = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut val as *mut u32 as *mut _),
+            Some(&mut size),
+        )
     };
-    let mut px = vec![0u8; N * N * 4];
-    let (cx, cy, rad) = (15.5f32, 15.5f32, 14.5f32);
-    for y in 0..N {
-        for x in 0..N {
-            let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
-            let a = (rad + 0.5 - d).clamp(0.0, 1.0);
-            let i = (y * N + x) * 4;
-            px[i] = (b as f32 * a) as u8;
-            px[i + 1] = (g as f32 * a) as u8;
-            px[i + 2] = (r as f32 * a) as u8;
-            px[i + 3] = (255.0 * a) as u8;
-        }
+    ok.is_ok() && val != 0
+}
+
+fn tray_icon_size() -> usize {
+    let sm = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    sm.clamp(16, 64) as usize
+}
+
+/// Signed distance to a rounded rectangle in 24x24 design coordinates (negative = inside).
+fn sd_rrect(px: f32, py: f32, x0: f32, y0: f32, w: f32, h: f32, r: f32) -> f32 {
+    let (cx, cy) = (x0 + w * 0.5, y0 + h * 0.5);
+    let (bx, by) = (w * 0.5 - r, h * 0.5 - r);
+    let qx = (px - cx).abs() - bx;
+    let qy = (py - cy).abs() - by;
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+fn blend_premul_bgra(px: &mut [u8], i: usize, r: u8, g: u8, b: u8, a: f32) {
+    if a <= 0.0 {
+        return;
     }
-    let n = st.connected.len();
-    if n > 0 {
-        let glyph = DIGITS[n.min(9)];
-        let scale = 4;
-        let (gx, gy) = (16 - 3 * scale / 2, 16 - 5 * scale / 2);
-        for (row, bits) in glyph.iter().enumerate() {
-            for col in 0..3 {
-                if bits & (0b100 >> col) != 0 {
-                    for dy in 0..scale {
-                        for dx in 0..scale {
-                            let (x, y) = (gx + col * scale + dx, gy + row * scale + dy);
-                            let i = (y * N + x) * 4;
-                            px[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+    let inv = 1.0 - a;
+    let db = px[i] as f32 / 255.0;
+    let dg = px[i + 1] as f32 / 255.0;
+    let dr = px[i + 2] as f32 / 255.0;
+    let da = px[i + 3] as f32 / 255.0;
+    px[i] = ((b as f32 / 255.0 * a + db * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+    px[i + 1] = ((g as f32 / 255.0 * a + dg * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+    px[i + 2] = ((r as f32 / 255.0 * a + dr * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+    px[i + 3] = ((a + da * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+}
+
+/// `size x size` premultiplied BGRA tray icon: Concept A side-by-side displays (status only;
+/// device names and count are shown in the tray tooltip).
+/// - Idle: outlined pair matching light/dark taskbar.
+/// - Connected (1+): secondary display filled Aside green (or amber when degraded).
+/// - Error: red status dot in the bottom-right corner.
+pub fn icon_pixels(st: &TrayState, size: usize, light_taskbar: bool) -> Vec<u8> {
+    let mut px = vec![0u8; size * size * 4];
+    let scale = size as f32 / 24.0;
+
+    let fg = if light_taskbar { (0x1Eu8, 0x23u8, 0x28u8) } else { (0xF2u8, 0xF4u8, 0xF6u8) };
+    let green = if light_taskbar { (0x2Eu8, 0xA0u8, 0x62u8) } else { (0x53u8, 0xC9u8, 0x8Au8) };
+    let amber = if light_taskbar { (0xD2u8, 0x99u8, 0x22u8) } else { (0xF0u8, 0xB4u8, 0x29u8) };
+    let red = (0xE5u8, 0x48u8, 0x4Du8);
+
+    let has_err = st.error.is_some();
+    let connected = !st.connected.is_empty();
+    let active_color = if st.degraded { amber } else { green };
+    let sub_filled = !has_err && connected;
+    let sub_color = if sub_filled { active_color } else { fg };
+
+    // Half stroke width in 24x24 design units (slightly beefed up at 16px for crispness).
+    let half_sw = if size <= 18 { 1.05f32 } else { 0.95f32 };
+    let dot_center = (18.6f32, 18.4f32);
+    let dot_cut_r = 4.8f32;
+    let dot_r = 3.7f32;
+
+    // 4x4 supersampling for crisp edges at 16 / 24 / 32 / 40 px.
+    const SUB: usize = 4;
+    let inv_n = 1.0 / (SUB * SUB) as f32;
+
+    for y in 0..size {
+        for x in 0..size {
+            let mut main_cov = 0.0f32;
+            let mut sub_cov = 0.0f32;
+            let mut cut_cov = 0.0f32;
+            let mut dot_cov = 0.0f32;
+
+            for sy in 0..SUB {
+                let vy = (y as f32 + (sy as f32 + 0.5) / SUB as f32) / scale;
+                for sx in 0..SUB {
+                    let vx = (x as f32 + (sx as f32 + 0.5) / SUB as f32) / scale;
+
+                    // Left primary display outline: (2.0, 4.5) 11.5 x 13.5, rx 2.2
+                    let dm = sd_rrect(vx, vy, 2.0, 4.5, 11.5, 13.5, 2.2);
+                    if dm.abs() <= half_sw {
+                        main_cov += inv_n;
+                    }
+
+                    // Right secondary display: (16.0, 7.5) 6.0 x 10.5, rx 1.8
+                    let ds = sd_rrect(vx, vy, 16.0, 7.5, 6.0, 10.5, 1.8);
+                    if (sub_filled && ds <= half_sw) || (!sub_filled && ds.abs() <= half_sw) {
+                        sub_cov += inv_n;
+                    }
+
+                    if has_err {
+                        let db = (vx - dot_center.0).hypot(vy - dot_center.1);
+                        if db <= dot_cut_r {
+                            cut_cov += inv_n;
+                        }
+                        if db <= dot_r {
+                            dot_cov += inv_n;
                         }
                     }
                 }
+            }
+
+            let idx = (y * size + x) * 4;
+            let keep = (1.0 - cut_cov).clamp(0.0, 1.0);
+            if main_cov * keep > 0.0 {
+                blend_premul_bgra(&mut px, idx, fg.0, fg.1, fg.2, main_cov * keep);
+            }
+            if sub_cov * keep > 0.0 {
+                blend_premul_bgra(&mut px, idx, sub_color.0, sub_color.1, sub_color.2, sub_cov * keep);
+            }
+            if dot_cov > 0.0 {
+                blend_premul_bgra(&mut px, idx, red.0, red.1, red.2, dot_cov);
             }
         }
     }
@@ -616,10 +737,13 @@ pub fn icon_pixels(st: &TrayState) -> Vec<u8> {
 }
 
 unsafe fn make_icon(st: &TrayState) -> HICON {
-    let px = icon_pixels(st);
-    let color = CreateBitmap(32, 32, 1, 32, Some(px.as_ptr() as *const _));
-    let mask_bits = vec![0u8; 32 * 32 / 8];
-    let mask = CreateBitmap(32, 32, 1, 1, Some(mask_bits.as_ptr() as *const _));
+    let size = tray_icon_size();
+    let px = icon_pixels(st, size, taskbar_is_light());
+    let color = CreateBitmap(size as i32, size as i32, 1, 32, Some(px.as_ptr() as *const _));
+    // Monochrome mask rows are WORD-aligned (2-byte multiples).
+    let mask_stride = (size + 15) / 16 * 2;
+    let mask_bits = vec![0u8; mask_stride * size];
+    let mask = CreateBitmap(size as i32, size as i32, 1, 1, Some(mask_bits.as_ptr() as *const _));
     let info = ICONINFO { fIcon: true.into(), xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
     let icon = CreateIconIndirect(&info).unwrap_or_default();
     let _ = DeleteObject(color.into());
@@ -680,6 +804,7 @@ unsafe fn ask_pin_dialog(device: &str, addr: &str) -> Option<String> {
     let class = WNDCLASSW {
         lpfnWndProc: Some(pin_wndproc),
         hInstance: hinst.into(),
+        hIcon: LoadIconW(Some(hinst.into()), PCWSTR(1 as *const u16)).unwrap_or_default(),
         lpszClassName: w!("AsidePinDialog"),
         hbrBackground: GetSysColorBrush(COLOR_WINDOW),
         hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -841,6 +966,7 @@ unsafe fn ask_connect_dialog(device: &str, addr: &str) -> Approval {
     let class = WNDCLASSW {
         lpfnWndProc: Some(connect_wndproc),
         hInstance: hinst.into(),
+        hIcon: LoadIconW(Some(hinst.into()), PCWSTR(1 as *const u16)).unwrap_or_default(),
         lpszClassName: w!("AsideConnectDialog"),
         hbrBackground: GetSysColorBrush(COLOR_WINDOW),
         hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -909,17 +1035,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn icon_colours_and_digit() {
-        let idle = icon_pixels(&TrayState::default());
-        // centre pixel grey, opaque
-        let c = (16 * 32 + 16) * 4;
-        assert_eq!(&idle[c..c + 4], &[128, 128, 128, 255]);
-        let one = icon_pixels(&TrayState { connected: vec!["tab".into()], ..Default::default() });
-        // the digit "1" puts white pixels in the centre column
-        assert!(one.chunks(4).any(|p| p == [255, 255, 255, 255]));
-        // corners stay transparent
-        assert_eq!(one[3], 0);
-        let err = icon_pixels(&TrayState { error: Some("x".into()), ..Default::default() });
-        assert_eq!(&err[c..c + 3], &[46, 34, 207]);
+    fn icon_colours_and_states() {
+        // Dark taskbar, 32px
+        let idle = icon_pixels(&TrayState::default(), 32, false);
+        assert_eq!(idle[3], 0, "top-left corner stays transparent");
+        // Centre of secondary screen (19, 12.75 in 24px space -> ~25, 17 in 32px) is hollow when idle
+        let sub_c = (17 * 32 + 25) * 4;
+        assert_eq!(idle[sub_c + 3], 0);
+
+        // Connected: secondary display filled bright Aside green (#53C98A -> BGRA 0x8A, 0xC9, 0x53, 0xFF)
+        let one = icon_pixels(&TrayState { connected: vec!["tab".into()], ..Default::default() }, 32, false);
+        assert_eq!(&one[sub_c..sub_c + 4], &[0x8A, 0xC9, 0x53, 0xFF]);
+
+        // Light taskbar connected: deeper Aside green (#2EA062 -> BGRA 0x62, 0xA0, 0x2E, 0xFF)
+        let one_light = icon_pixels(&TrayState { connected: vec!["tab".into()], ..Default::default() }, 32, true);
+        assert_eq!(&one_light[sub_c..sub_c + 4], &[0x62, 0xA0, 0x2E, 0xFF]);
+
+        // Multi-device uses the same clean connected icon (count lives in the tooltip)
+        let two = icon_pixels(&TrayState { connected: vec!["a".into(), "b".into()], ..Default::default() }, 32, false);
+        assert_eq!(two, one);
+        let tip = tooltip(&TrayState { connected: vec!["a".into(), "b".into()], ..Default::default() });
+        assert!(tip.contains("(2)") && tip.contains("a, b"), "tooltip shows count and names: {tip}");
+
+        // Degraded: amber secondary screen (#F0B429 -> BGRA 0x29, 0xB4, 0xF0, 0xFF)
+        let deg = icon_pixels(&TrayState { connected: vec!["tab".into()], degraded: true, ..Default::default() }, 32, false);
+        assert_eq!(&deg[sub_c..sub_c + 4], &[0x29, 0xB4, 0xF0, 0xFF]);
+
+        // Error: red dot (#E5484D -> BGRA 0x4D, 0x48, 0xE5) in bottom-right corner
+        let err = icon_pixels(&TrayState { error: Some("x".into()), ..Default::default() }, 32, false);
+        let dot = (25 * 32 + 25) * 4;
+        assert_eq!(&err[dot..dot + 3], &[0x4D, 0x48, 0xE5]);
     }
 }
