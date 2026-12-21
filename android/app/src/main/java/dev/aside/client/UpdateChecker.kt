@@ -105,6 +105,10 @@ object UpdateChecker {
                         }.apply()
                         if (info != null) UpdateCheckResult.Available(info) else UpdateCheckResult.UpToDate
                     }
+                    HttpURLConnection.HTTP_FORBIDDEN, 429 -> {
+                        Log.i(TAG, "GitHub API returned HTTP $code; falling back to web releases/latest")
+                        return@withContext checkWebFallback(prefs, current)
+                    }
                     else -> {
                         Log.w(TAG, "update check HTTP $code")
                         UpdateCheckResult.Error
@@ -115,6 +119,55 @@ object UpdateChecker {
             }
         } catch (e: Exception) {
             Log.w(TAG, "update check failed: ${e.message}")
+            UpdateCheckResult.Error
+        }
+    }
+
+    private fun checkWebFallback(prefs: android.content.SharedPreferences, current: String): UpdateCheckResult {
+        return try {
+            val conn = (URL(RELEASES_PAGE_URL).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                connectTimeout = 10_000
+                readTimeout = 15_000
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "Aside-Android/$current")
+            }
+            try {
+                val code = conn.responseCode
+                val now = System.currentTimeMillis()
+                when (code) {
+                    HttpURLConnection.HTTP_NOT_FOUND -> {
+                        clearCache(prefs, now)
+                        UpdateCheckResult.UpToDate
+                    }
+                    HttpURLConnection.HTTP_OK -> {
+                        val body = conn.inputStream.bufferedReader().use { it.readText() }
+                        val info = parseRelease(body, current)
+                        prefs.edit().apply {
+                            putLong("checked_ms", now)
+                            if (info != null) {
+                                putString("version", info.version)
+                                putString("url", info.pageUrl)
+                                putString("notes", info.notes)
+                            } else {
+                                remove("version")
+                                remove("url")
+                                remove("notes")
+                            }
+                        }.apply()
+                        if (info != null) UpdateCheckResult.Available(info) else UpdateCheckResult.UpToDate
+                    }
+                    else -> {
+                        Log.w(TAG, "web fallback update check HTTP $code")
+                        UpdateCheckResult.Error
+                    }
+                }
+            } finally {
+                conn.disconnect()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "web fallback update check failed: ${e.message}")
             UpdateCheckResult.Error
         }
     }
@@ -153,7 +206,12 @@ object UpdateChecker {
         val rawTag = obj.optString("tag_name", "").trim()
         val version = rawTag.removePrefix("v").removePrefix("V")
         if (version.isEmpty() || !isNewer(currentVersion, version)) return null
-        val htmlUrl = obj.optString("html_url", "").takeIf { isAllowedUrl(it) } ?: RELEASES_PAGE_URL
+        val htmlUrl = obj.optString("html_url", "").ifEmpty {
+            obj.optString("update_url", "")
+                .takeIf { it.startsWith("/KamiyaShiroba/Aside/releases/tag/") }
+                ?.let { "https://github.com$it" }
+                .orEmpty()
+        }.takeIf { isAllowedUrl(it) } ?: RELEASES_PAGE_URL
         val rawNotes = obj.optString("body", "").replace("\r\n", "\n").trim()
         val notes = if (rawNotes.length <= MAX_NOTES_CHARS) rawNotes else rawNotes.take(MAX_NOTES_CHARS) + "…"
         return UpdateInfo(version = version, pageUrl = htmlUrl, notes = notes)

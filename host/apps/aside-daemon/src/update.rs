@@ -235,6 +235,8 @@ struct GhRelease {
     #[serde(default)]
     html_url: String,
     #[serde(default)]
+    update_url: String,
+    #[serde(default)]
     body: Option<String>,
     #[serde(default)]
     draft: bool,
@@ -276,8 +278,15 @@ pub fn parse_github_release(json: &str, current_version: &str) -> Result<Option<
     if !is_newer(current_version, &version) {
         return Ok(None);
     }
-    let page_url = if is_allowed_release_url(&rel.html_url) {
+    let candidate_url = if !rel.html_url.is_empty() {
         rel.html_url
+    } else if rel.update_url.starts_with("/KamiyaShiroba/Aside/releases/tag/") {
+        format!("https://github.com{}", rel.update_url)
+    } else {
+        String::new()
+    };
+    let page_url = if is_allowed_release_url(&candidate_url) {
+        candidate_url
     } else {
         RELEASES_PAGE_URL.to_string()
     };
@@ -301,6 +310,13 @@ enum FetchOutcome {
     Body { body: String, etag: Option<String> },
 }
 
+enum HttpOutcome {
+    NotModified,
+    NoReleases,
+    RateLimited(u32),
+    Body { body: String, etag: Option<String> },
+}
+
 struct WinHttpGuard(*mut c_void);
 
 impl Drop for WinHttpGuard {
@@ -318,6 +334,25 @@ fn wide_z(s: &str) -> Vec<u16> {
 }
 
 fn fetch_release_json(url_str: &str, user_agent: &str, etag: Option<&str>) -> Result<FetchOutcome> {
+    let api_headers = "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n";
+    match fetch_http(url_str, user_agent, api_headers, etag)? {
+        HttpOutcome::NotModified => Ok(FetchOutcome::NotModified),
+        HttpOutcome::NoReleases => Ok(FetchOutcome::NoReleases),
+        HttpOutcome::Body { body, etag } => Ok(FetchOutcome::Body { body, etag }),
+        HttpOutcome::RateLimited(code) if url_str == LATEST_API_URL => {
+            tracing::info!("GitHub API returned HTTP {code} (rate limited); falling back to github.com/releases/latest");
+            match fetch_http(RELEASES_PAGE_URL, user_agent, "Accept: application/json\r\n", None)? {
+                HttpOutcome::NotModified => Ok(FetchOutcome::NotModified),
+                HttpOutcome::NoReleases => Ok(FetchOutcome::NoReleases),
+                HttpOutcome::Body { body, .. } => Ok(FetchOutcome::Body { body, etag: None }),
+                HttpOutcome::RateLimited(c2) => bail!("HTTP status {c2}"),
+            }
+        }
+        HttpOutcome::RateLimited(code) => bail!("HTTP status {code}"),
+    }
+}
+
+fn fetch_http(url_str: &str, user_agent: &str, base_headers: &str, etag: Option<&str>) -> Result<HttpOutcome> {
     let parsed = url::Url::parse(url_str).context("invalid update URL")?;
     let is_https = match parsed.scheme() {
         "https" => true,
@@ -339,7 +374,7 @@ fn fetch_release_json(url_str: &str, user_agent: &str, etag: Option<&str>) -> Re
     let host_w = wide_z(host);
     let path_w = wide_z(&path);
 
-    let mut headers = String::from("Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n");
+    let mut headers = String::from(base_headers);
     if let Some(e) = etag {
         headers.push_str(&format!("If-None-Match: {e}\r\n"));
     }
@@ -396,8 +431,9 @@ fn fetch_release_json(url_str: &str, user_agent: &str, etag: Option<&str>) -> Re
         .context("WinHttpQueryHeaders status")?;
 
         match status {
-            304 => return Ok(FetchOutcome::NotModified),
-            404 => return Ok(FetchOutcome::NoReleases),
+            304 => return Ok(HttpOutcome::NotModified),
+            404 => return Ok(HttpOutcome::NoReleases),
+            403 | 429 => return Ok(HttpOutcome::RateLimited(status)),
             200 => {}
             other => bail!("HTTP status {other}"),
         }
@@ -426,7 +462,7 @@ fn fetch_release_json(url_str: &str, user_agent: &str, etag: Option<&str>) -> Re
             }
         }
         let text = String::from_utf8(body).context("update response was not UTF-8")?;
-        Ok(FetchOutcome::Body { body: text, etag: new_etag })
+        Ok(HttpOutcome::Body { body: text, etag: new_etag })
     }
 }
 
@@ -492,5 +528,29 @@ mod tests {
         let info = parse_github_release(evil, "0.1.0").unwrap().expect("update");
         assert_eq!(info.page_url, RELEASES_PAGE_URL);
         assert!(info.download_url.is_none());
+    }
+
+    #[test]
+    fn parse_web_fallback_release_json() {
+        let web_json = r#"{"id":490781350,"tag_name":"v1.0.1","update_url":"/KamiyaShiroba/Aside/releases/tag/v1.0.1"}"#;
+        let info = parse_github_release(web_json, "1.0.0").unwrap().expect("expected update");
+        assert_eq!(info.version, "1.0.1");
+        assert_eq!(info.page_url, "https://github.com/KamiyaShiroba/Aside/releases/tag/v1.0.1");
+        assert!(info.notes.is_empty());
+        assert!(parse_github_release(web_json, "1.0.1").unwrap().is_none());
+    }
+
+    #[test]
+    #[ignore]
+    fn live_github_check() {
+        let out = fetch_release_json(LATEST_API_URL, "Aside/1.0.0", None).expect("live fetch");
+        match out {
+            FetchOutcome::Body { body, .. } => {
+                let info = parse_github_release(&body, "1.0.0").expect("parse").expect("newer than 1.0.0");
+                println!("Live detected latest: {} -> {}", info.version, info.page_url);
+                assert!(is_newer("1.0.0", &info.version));
+            }
+            _ => panic!("unexpected outcome"),
+        }
     }
 }
