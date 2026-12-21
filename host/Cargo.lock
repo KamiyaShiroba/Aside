@@ -101,7 +101,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "aside-client"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "android_logger",
  "anyhow",
@@ -119,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "aside-daemon"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "aside-i18n",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "aside-i18n"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "fluent-bundle",
  "fluent-syntax",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "aside-input"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "aside-proto",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "aside-media"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "tracing",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "aside-proto"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "aside-session"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "aside-input",
@@ -222,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "aside-settings"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "aside-proto",
  "serde_json",
@@ -236,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "aside-wintab"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "aside-proto",
  "windows 0.61.3",
@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "color-check"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "aside-media",
@@ -2516,7 +2516,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "m0-bench"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "windows 0.61.3",
  "windows-core 0.61.2",
@@ -4938,7 +4938,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vdisplay-setup"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "windows 0.61.3",
  "windows-core 0.61.2",

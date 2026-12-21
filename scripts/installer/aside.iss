@@ -1,8 +1,8 @@
 ﻿; Aside Windows installer (Inno Setup 6)
-; Build via: iscc /DAppVersion=1.0.1 /DStageDir=..\..\dist\stage-windows scripts\installer\aside.iss
+; Build via: iscc /DAppVersion=1.0.2 /DStageDir=..\..\dist\stage-windows scripts\installer\aside.iss
 
 #ifndef AppVersion
-  #define AppVersion "1.0.1"
+  #define AppVersion "1.0.2"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\dist\stage-windows"
