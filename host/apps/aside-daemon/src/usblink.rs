@@ -58,7 +58,7 @@ fn detect(ip: IpAddr) -> Option<UsbLink> {
     let guid = adapter_for(ip)?;
     let instance = reg_string(&format!(r"SYSTEM\CurrentControlSet\Control\Network\{{4D36E972-E325-11CE-BFC1-08002BE10318}}\{guid}\Connection"), "PnPInstanceId")?;
     let link = usb_speed(&instance);
-    tracing::info!("{ip} is on adapter {instance}: {link:?}");
+    tracing::debug!("{ip} is on adapter {instance}: {link:?}");
     if link.is_some() {
         let mut tether = TETHER.lock().unwrap();
         if !tether.contains(&guid) {

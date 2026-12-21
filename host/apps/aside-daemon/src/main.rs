@@ -2,8 +2,8 @@
 //! Discovery (mDNS), pairing and launch (HTTP/HTTPS), RTSP handshake, tray icon. No GPU, no
 //! encoder: after the handshake it starts an `aside-session` process that does the streaming.
 //!
-//! No console window: logs go to %LOCALAPPDATA%\Aside\logs\daemon.log, or to the terminal when
-//! started from one.
+//! No console window: logs go to %LOCALAPPDATA%\Aside\logs\aside-YYYY-MM-DD.log (rotated by
+//! day/size and pruned by age/total size), or to the terminal when started from one.
 #![windows_subsystem = "windows"]
 
 use std::net::IpAddr;
@@ -31,6 +31,7 @@ mod autostart;
 mod v1host;
 mod desktop;
 mod edid;
+mod logrot;
 mod sessions;
 mod strings;
 mod toast;
@@ -51,10 +52,9 @@ fn init_logging() -> std::path::PathBuf {
     if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) }.is_ok() {
         tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
     } else {
-        let _ = std::fs::create_dir_all(&log_dir);
-        match std::fs::OpenOptions::new().create(true).append(true).open(log_dir.join("daemon.log")) {
-            Ok(f) => tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false).with_writer(std::sync::Mutex::new(f)).init(),
-            Err(_) => tracing_subscriber::fmt().with_env_filter(filter).init(),
+        match logrot::RollingLog::open(log_dir.clone(), logrot::LogConfig::default()) {
+            Ok(w) => tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false).with_writer(std::sync::Mutex::new(w)).init(),
+            Err(_) => tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false).init(),
         }
     }
     log_dir

@@ -127,7 +127,7 @@ async fn handle(acceptor: tokio_rustls::TlsAcceptor, stream: tokio::net::TcpStre
         return Ok(());
     }
     let (paired, trusted) = info.client_status(&cert);
-    tracing::info!("hello from {device_name} ({peer}, app {app}, id {}…): paired {paired}", &device_id.chars().take(8).collect::<String>());
+    tracing::debug!("hello from {device_name} ({peer}, app {app}, id {}…): paired {paired}", &device_id.chars().take(8).collect::<String>());
     let welcome = Msg::Welcome { proto: PROTO, host: info.version(), host_id: info.host_id(), host_name: info.host_name(), paired, trusted, input_blocked: info.input_blocked(&cert), usb: info.usb_link(peer), host_wifi: info.host_wifi(peer), caps: vec![] };
     write_msg(&mut tls, &welcome).await?;
     let client_fp = fingerprint(&cert);

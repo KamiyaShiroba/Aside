@@ -165,6 +165,7 @@ fn start_video(
     let sender = std::thread::Builder::new().name("aside-video-send".into()).spawn(move || {
         let s = socket2::SockRef::from(&*sock);
         let (mut frames, mut bytes, mut last_log) = (0u64, 0u64, Instant::now());
+        let mut last_info_log = Instant::now();
         // Where the host latency goes (sums in 100 ns units, new-content frames only):
         // capture -> encoder input (pacing + colour conversion), encoding, encoder -> sent.
         let (mut t_queue, mut t_enc, mut t_send, mut t_n) = (0i64, 0i64, 0i64, 0i64);
@@ -233,15 +234,29 @@ fn start_video(
             }
             if last_log.elapsed() >= Duration::from_secs(5) {
                 let secs = last_log.elapsed().as_secs_f64();
+                let fps = frames as f64 / secs;
+                let mbps = bytes as f64 * 8.0 / secs / 1e6;
                 let ms = |t: i64| if t_n > 0 { t as f64 / t_n as f64 / 10_000.0 } else { 0.0 };
-                tracing::info!(
-                    "video: {:.1} fps, {:.1} Mbps; latency capture->encoder {:.1} ms, encode {:.1} ms, ->send {:.1} ms",
-                    frames as f64 / secs,
-                    bytes as f64 * 8.0 / secs / 1e6,
-                    ms(t_queue),
-                    ms(t_enc),
-                    ms(t_send)
-                );
+                if last_info_log.elapsed() >= Duration::from_secs(60) {
+                    tracing::info!(
+                        "video: {:.1} fps, {:.1} Mbps; latency capture->encoder {:.1} ms, encode {:.1} ms, ->send {:.1} ms",
+                        fps,
+                        mbps,
+                        ms(t_queue),
+                        ms(t_enc),
+                        ms(t_send)
+                    );
+                    last_info_log = Instant::now();
+                } else {
+                    tracing::debug!(
+                        "video: {:.1} fps, {:.1} Mbps; latency capture->encoder {:.1} ms, encode {:.1} ms, ->send {:.1} ms",
+                        fps,
+                        mbps,
+                        ms(t_queue),
+                        ms(t_enc),
+                        ms(t_send)
+                    );
+                }
                 (frames, bytes, last_log) = (0, 0, Instant::now());
                 (t_queue, t_enc, t_send, t_n) = (0, 0, 0, 0);
             }
